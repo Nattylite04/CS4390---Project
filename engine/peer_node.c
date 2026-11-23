@@ -1,4 +1,24 @@
 #include "network_protocol.h"
+#include <ctype.h>
+#include <signal.h>
+#include <stdarg.h>
+
+/*
+ * Peer program.
+ *
+ * Running ./peer with no arguments starts ONE long-lived peer process:
+ *   - a server thread that answers chunk requests from other peers,
+ *   - a heartbeat thread that sends updatetracker for shared files every
+ *     refresh period (clientThreadConfig.cfg),
+ *   - a command prompt on stdin for manual testing (REQ LIST, GET x.track,
+ *     createtracker ..., updatetracker ..., plus share/help/quit helpers).
+ *     Each download runs in its own thread so the prompt stays usable.
+ *
+ * The old one-shot subcommands (./peer serve | share | list | get ...) are
+ * kept so run_local_demo.sh keeps working.
+ */
+
+#define DEFAULT_REFRESH_SECONDS 900 /* spec: 15 minutes by default */
 
 // Global peer configuration settings
 static char tracker_ip[64];
@@ -6,6 +26,20 @@ static int tracker_port;
 static int own_port;
 static int refresh_seconds;
 static char shared[256];
+
+// Name printed in front of every log line, e.g. "Peer1". Taken from the
+// PEER_NAME environment variable, or else from the folder the peer runs in.
+static char peer_name[64] = "Peer";
+
+// Prebuilt "<name> terminated\n" so the signal handler can print it safely
+static char bye_line[96];
+
+// IP this peer advertises to the tracker; looked up once, then reused
+static char my_ip[64];
+static pthread_mutex_t ip_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// Keeps lines from different threads from being mixed together on screen
+static pthread_mutex_t out_lock = PTHREAD_MUTEX_INITIALIZER;
 
 // Metadata for a single peer hosting a file range
 typedef struct
@@ -47,32 +81,125 @@ typedef struct
     int fd;
 } service_job;
 
-// Find the local IP used to reach the tracker.
+/* ------------------------------------------------------------------ */
+/* Logging                                                             */
+/* ------------------------------------------------------------------ */
+
+// Print one event line to stdout as "PeerN: <message>"
+static void say(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    pthread_mutex_lock(&out_lock);
+    printf("%s: ", peer_name);
+    vprintf(fmt, ap);
+    fflush(stdout);
+    pthread_mutex_unlock(&out_lock);
+    va_end(ap);
+}
+
+// Same as say(), but for errors, on stderr
+static void say_err(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    pthread_mutex_lock(&out_lock);
+    fprintf(stderr, "%s: ", peer_name);
+    vfprintf(stderr, fmt, ap);
+    pthread_mutex_unlock(&out_lock);
+    va_end(ap);
+}
+
+// Print a (possibly multi-line) tracker reply, one prefixed line at a time
+static void say_reply(const char *reply)
+{
+    pthread_mutex_lock(&out_lock);
+    const char *line = reply;
+    while (*line)
+    {
+        const char *end = strchr(line, '\n');
+        int len = end ? (int)(end - line) : (int)strlen(line);
+        if (len > 0)
+            printf("%s: %.*s\n", peer_name, len, line);
+        if (!end)
+            break;
+        line = end + 1;
+    }
+    fflush(stdout);
+    pthread_mutex_unlock(&out_lock);
+}
+
+// Work out the peer's display name: PEER_NAME, else the folder name
+// with a capital first letter (peer1 -> Peer1)
+static void init_name(void)
+{
+    const char *env = getenv("PEER_NAME");
+    char cwd[512];
+
+    if (env && *env)
+    {
+        snprintf(peer_name, sizeof(peer_name), "%s", env);
+    }
+    else if (getcwd(cwd, sizeof(cwd)))
+    {
+        const char *base = strrchr(cwd, '/');
+        base = base ? base + 1 : cwd;
+        if (*base)
+            snprintf(peer_name, sizeof(peer_name), "%.63s", base);
+    }
+
+    peer_name[0] = (char)toupper((unsigned char)peer_name[0]);
+    snprintf(bye_line, sizeof(bye_line), "%s terminated\n", peer_name);
+}
+
+// Ctrl-C or kill: print "PeerN terminated" and stop.
+// Only async-signal-safe calls (write, _exit) are allowed here.
+static void on_terminate(int sig)
+{
+    (void)sig;
+    ssize_t ignored = write(STDOUT_FILENO, bye_line, strlen(bye_line));
+    (void)ignored;
+    _exit(0);
+}
+
+/* ------------------------------------------------------------------ */
+/* Tracker communication                                               */
+/* ------------------------------------------------------------------ */
+
+// Find the IP this peer should advertise to the tracker.
+// PEER_ADVERTISE_IP wins; otherwise use the local address of a connection
+// to the tracker (the interface that actually reaches it).
 static void local_ip(char out[64])
 {
-    const char *lan_ip = getenv("PEER_ADVERTISE_IP");
-    if (lan_ip && *lan_ip)
-    {
-        snprintf(out, 64, "%s", lan_ip);
-        return;
-    }
-    strcpy(out, "127.0.0.1");
-    int sock = connect_to(tracker_ip, tracker_port);
-    if (sock < 0)
-        return;
+    pthread_mutex_lock(&ip_lock);
 
-    // Query the local socket address assigned by the OS
-    struct sockaddr_in local;
-    socklen_t n = sizeof(local);
-
-    if (getsockname(
-            sock, (struct sockaddr *)&local,
-            &n) == 0)
+    if (!my_ip[0])
     {
-        inet_ntop(AF_INET, &local.sin_addr,
-                  out, 64);
+        const char *lan_ip = getenv("PEER_ADVERTISE_IP");
+        if (lan_ip && *lan_ip)
+        {
+            snprintf(my_ip, sizeof(my_ip), "%s", lan_ip);
+        }
+        else
+        {
+            int sock = connect_to(tracker_ip, tracker_port);
+            if (sock >= 0)
+            {
+                // Query the local socket address assigned by the OS
+                struct sockaddr_in local;
+                socklen_t n = sizeof(local);
+                if (getsockname(sock, (struct sockaddr *)&local, &n) == 0)
+                    inet_ntop(AF_INET, &local.sin_addr, my_ip, sizeof(my_ip));
+                close(sock);
+            }
+        }
     }
-    close(sock);
+
+    // Tracker unreachable: fall back to loopback, but don't cache it so
+    // the real address is picked up once the tracker is back
+    snprintf(out, 64, "%s", my_ip[0] ? my_ip : "127.0.0.1");
+
+    pthread_mutex_unlock(&ip_lock);
 }
 
 // Send a command to the tracker and collect its reply.
@@ -82,7 +209,8 @@ static int tracker_request(
     int fd = connect_to(tracker_ip, tracker_port);
     if (fd < 0)
     {
-        perror("connect to tracker");
+        say_err("cannot reach tracker %s:%d (%s)\n",
+                tracker_ip, tracker_port, strerror(errno));
         return -1;
     }
 
@@ -93,7 +221,7 @@ static int tracker_request(
         return -1;
     }
     shutdown(fd, SHUT_WR);
-    
+
     size_t used = 0, cap = 8192;
     char *data = malloc(cap);
 
@@ -150,14 +278,61 @@ static int tracker_request(
     return 0;
 }
 
-// Register one complete shared file.
-static int command_share(const char *name)
+// Update the byte range available at this peer.
+static int command_update(
+    const char *name, long long first, long long last)
 {
-    if (!good_name(name))
+    if (!good_name(name) ||
+        first < 0 || last < first)
+    {
+        say_err("usage: updatetracker FILE START END\n");
+        return 1;
+    }
+
+    char ip[64], req[LINE_MAX_LEN];
+    char *reply = NULL;
+
+    local_ip(ip);
+
+    snprintf(req, sizeof(req),
+             "<updatetracker %s %lld %lld %s %d>\n",
+             name, first, last, ip, own_port);
+
+    say("updatetracker %s %lld %lld %s %d\n",
+        name, first, last, ip, own_port);
+
+    if (tracker_request(req, &reply))
         return 1;
 
-    char path[512], hash[33];
+    say_reply(reply);
+
+    int ok = strstr(reply, " succ>") != NULL;
+
+    free(reply);
+    return ok ? 0 : 1;
+}
+
+// Register one complete shared file with an optional description.
+// Spaces in the description become '_' because protocol fields are
+// space-separated. If another peer already created the tracker file,
+// register this peer as a seed with updatetracker instead.
+static int command_share(const char *name, const char *description)
+{
+    if (!good_name(name))
+    {
+        say_err("bad file name: %s\n", name ? name : "");
+        return 1;
+    }
+
+    char path[512], hash[33], desc[160];
     char ip[64], req[LINE_MAX_LEN];
+
+    // Clean up the description so it is a single protocol token
+    snprintf(desc, sizeof(desc), "%s",
+             description && *description ? description : "no_description");
+    for (char *c = desc; *c; ++c)
+        if (isspace((unsigned char)*c) || *c == '<' || *c == '>')
+            *c = '_';
 
     snprintf(path, sizeof(path),
              "%s/%s", shared, name);
@@ -169,9 +344,7 @@ static int command_share(const char *name)
         !S_ISREG(st.st_mode) ||
         md5_file(path, hash))
     {
-
-        fprintf(stderr,
-                "Cannot share file: %s\n", path);
+        say_err("cannot share %s (not found in %s/)\n", name, shared);
         return 1;
     }
 
@@ -179,51 +352,31 @@ static int command_share(const char *name)
 
     // Format and send the tracker creation message
     snprintf(req, sizeof(req),
-             "<createtracker %s %lld class_demo "
-             "%s %s %d>\n",
-             name, (long long)st.st_size,
+             "<createtracker %s %lld %s %s %s %d>\n",
+             name, (long long)st.st_size, desc,
              hash, ip, own_port);
 
+    say("createtracker %s %lld %s %s %s %d\n",
+        name, (long long)st.st_size, desc, hash, ip, own_port);
+
     char *reply = NULL;
 
     if (tracker_request(req, &reply))
         return 1;
 
-    printf("[peer %d] share %s: %s",
-           own_port, name, reply);
+    say_reply(reply);
 
-    int ok =
-        strstr(reply, "createtracker succ") != NULL;
-
-    free(reply);
-    return ok ? 0 : 1;
-}
-
-// Update the byte range available at this peer.
-static int command_update(
-    const char *name, long long first, long long last)
-{
-    if (!good_name(name) ||
-        first < 0 || last < first)
-        return 1;
-
-    char ip[64], req[LINE_MAX_LEN];
-    char *reply = NULL;
-
-    local_ip(ip);
-
-    snprintf(req, sizeof(req),
-             "<updatetracker %s %lld %lld %s %d>\n",
-             name, first, last, ip, own_port);
-
-    if (tracker_request(req, &reply))
-        return 1;
-
-    printf("[peer %d] %s", own_port, reply);
-
-    int ok = strstr(reply, " succ>") != NULL;
+    int ok = strstr(reply, "createtracker succ") != NULL;
+    int exists = strstr(reply, "createtracker ferr") != NULL;
 
     free(reply);
+
+    if (exists)
+    {
+        say("tracker file already exists; registering as a seed\n");
+        return command_update(name, 0, (long long)st.st_size);
+    }
+
     return ok ? 0 : 1;
 }
 
@@ -232,12 +385,29 @@ static int command_list(void)
 {
     char *reply = NULL;
 
+    say("REQ LIST\n");
+
     if (tracker_request("<REQ LIST>\n", &reply))
         return 1;
 
-    printf("[peer %d] available tracker files:\n%s",
-           own_port, reply);
+    say_reply(reply);
 
+    free(reply);
+    return 0;
+}
+
+// Send a createtracker/updatetracker line exactly as typed (manual testing)
+static int command_raw(const char *line)
+{
+    char req[LINE_MAX_LEN], *reply = NULL;
+
+    snprintf(req, sizeof(req), "<%s>\n", line);
+    say("%s\n", line);
+
+    if (tracker_request(req, &reply))
+        return 1;
+
+    say_reply(reply);
     free(reply);
     return 0;
 }
@@ -261,13 +431,18 @@ static int get_tracker(
         name[n - 6] = 0;
 
     if (!good_name(name))
+    {
+        say_err("bad file name: %s\n", filename);
         return 1;
+    }
 
     char req[256];
     char *response = NULL;
 
     snprintf(req, sizeof(req),
              "<GET %s.track>\n", name);
+
+    say("GET %s.track\n", name);
 
     if (tracker_request(req, &response))
         return 1;
@@ -281,8 +456,7 @@ static int get_tracker(
 
     if (!begin || !end || end < begin)
     {
-        fprintf(stderr,
-                "Tracker GET failed: %s\n", response);
+        say_err("tracker has no %s.track\n", name);
 
         free(response);
         return 1;
@@ -301,9 +475,7 @@ static int get_tracker(
         md5_data(begin, bytes, actual) ||
         strcmp(expected, actual))
     {
-
-        fprintf(stderr,
-                "Tracker checksum failed\n");
+        say_err("%s.track checksum failed\n", name);
         free(response);
         return 1;
     }
@@ -372,7 +544,7 @@ static int get_tracker(
         strlen(info->hash) != 32 ||
         info->size < 0)
     {
-
+        say_err("%s.track is malformed\n", name);
         free(response);
         return 1;
     }
@@ -411,14 +583,16 @@ static int get_tracker(
         fclose(f);
     }
 
-    printf("[peer %d] GET %s.track verified; "
-           "%d seed(s), %lld bytes\n",
-           own_port, name,
-           info->count, info->size);
+    say("%s.track verified (MD5 ok); %d seed(s), %lld bytes\n",
+        name, info->count, info->size);
 
     free(response);
     return 0;
 }
+
+/* ------------------------------------------------------------------ */
+/* Server side: answering other peers                                  */
+/* ------------------------------------------------------------------ */
 
 // Handle one incoming file-chunk request.
 static void *handle_file_client(void *arg)
@@ -452,6 +626,9 @@ static void *handle_file_client(void *arg)
         length == 0 ||
         length > CHUNK_MAX)
     {
+        // Spec: chunk requests over 1024 bytes must get <GET invalid>
+        say("rejected chunk request \"%s\" (max %d bytes)\n",
+            request, CHUNK_MAX);
 
         send_all(fd, "<GET invalid>\n",
                  strlen("<GET invalid>\n"));
@@ -531,6 +708,15 @@ static void *heartbeat(void *unused)
             if (!good_name(entry->d_name))
                 continue;
 
+            // A file with a cached tracker is still downloading. Its size
+            // on disk is pre-allocated, so it must not be advertised as
+            // complete here (segment updates are sent by the downloader).
+            char cache_path[256];
+            snprintf(cache_path, sizeof(cache_path),
+                     "cache/%s.track", entry->d_name);
+            if (!access(cache_path, F_OK))
+                continue;
+
             char path[512];
 
             snprintf(path, sizeof(path),
@@ -555,32 +741,11 @@ static void *heartbeat(void *unused)
     return NULL;
 }
 
-// Run the peer's multithreaded file server.
-static int command_serve(void)
+// Accept incoming peer connections forever; one detached thread each
+static void *serve_loop(void *arg)
 {
-    int listener = listen_on(own_port);
+    int listener = *(int *)arg;
 
-    if (listener < 0)
-    {
-        perror("peer listen");
-        return 1;
-    }
-
-    // Start background thread for periodic tracker heartbeats
-    pthread_t ticker;
-
-    if (!pthread_create(
-            &ticker, NULL, heartbeat, NULL))
-    {
-
-        pthread_detach(ticker);
-    }
-
-    printf("[peer %d] serving folder %s/; "
-           "threaded socket server ready\n",
-           own_port, shared);
-
-    // Accept incoming peer connections and spawn a detached handler thread
     while (1)
     {
         int fd = accept(listener, NULL, NULL);
@@ -590,7 +755,7 @@ static int command_serve(void)
             if (errno == EINTR)
                 continue;
 
-            perror("accept");
+            say_err("accept: %s\n", strerror(errno));
             continue;
         }
 
@@ -620,9 +785,45 @@ static int command_serve(void)
         pthread_detach(thread);
     }
 
-    close(listener);
+    return NULL;
+}
+
+// Start the background heartbeat thread
+static void start_heartbeat(void)
+{
+    pthread_t ticker;
+
+    if (!pthread_create(&ticker, NULL, heartbeat, NULL))
+        pthread_detach(ticker);
+    else
+        say_err("could not start heartbeat thread\n");
+}
+
+// One-shot "serve" mode: file server + heartbeat in the foreground.
+static int command_serve(void)
+{
+    static int listener;
+
+    listener = listen_on(own_port);
+
+    if (listener < 0)
+    {
+        say_err("cannot listen on port %d (%s)\n",
+                own_port, strerror(errno));
+        return 1;
+    }
+
+    start_heartbeat();
+
+    say("serving folder %s/ on port %d\n", shared, own_port);
+
+    serve_loop(&listener);
     return 0;
 }
+
+/* ------------------------------------------------------------------ */
+/* Client side: downloading                                            */
+/* ------------------------------------------------------------------ */
 
 // Download one chunk from a selected seed.
 static int receive_chunk(
@@ -776,15 +977,13 @@ static void *download_worker(void *arg)
     q->failures += errors;
     pthread_mutex_unlock(&q->queue_lock);
 
-    printf("[peer %d] worker %d finished: "
-           "%d chunk(s), %d error(s)\n",
-           own_port, a->worker_no,
-           completed, errors);
+    say("worker %d finished: %d chunk(s), %d error(s)\n",
+        a->worker_no, completed, errors);
 
     return NULL;
 }
 
-// Automatically download a file using 4 workers.
+// Get the tracker file, then download the file using 4 workers.
 static int command_get(const char *name)
 {
     file_info info;
@@ -794,8 +993,7 @@ static int command_get(const char *name)
 
     if (!info.count)
     {
-        fprintf(stderr,
-                "No seed is available\n");
+        say_err("no seed is available for %s\n", info.name);
         return 1;
     }
 
@@ -811,8 +1009,7 @@ static int command_get(const char *name)
     if (output < 0 ||
         ftruncate(output, (off_t)info.size))
     {
-
-        perror("download output");
+        say_err("cannot write %s (%s)\n", path, strerror(errno));
 
         if (output >= 0)
             close(output);
@@ -835,9 +1032,8 @@ static int command_get(const char *name)
 
     int started = 0;
 
-    printf("[peer %d] starting 4 workers; "
-           "shared queue, max chunk %d bytes\n",
-           own_port, CHUNK_MAX);
+    say("downloading %s (%lld bytes) with 4 threads, %d-byte chunks\n",
+        info.name, info.size, CHUNK_MAX);
 
     for (int i = 0; i < 4; ++i)
     {
@@ -871,18 +1067,14 @@ static int command_get(const char *name)
         md5_file(path, actual) ||
         strcmp(actual, info.hash))
     {
-
-        fprintf(stderr,
-                "[peer %d] download failed "
-                "(chunks=%d / MD5 mismatch)\n",
-                own_port, q.failures);
+        say_err("download of %s FAILED (%d chunk error(s) or MD5 mismatch)\n",
+                info.name, q.failures);
 
         return 1;
     }
 
-    printf("[peer %d] download COMPLETE: "
-           "%s; MD5 MATCH %s\n",
-           own_port, info.name, actual);
+    say("File %s download complete; MD5 match %s\n",
+        info.name, actual);
 
     // Clean up cached tracker file and register as a new seed
     char cache_path[256];
@@ -896,30 +1088,49 @@ static int command_get(const char *name)
         info.name, 0, info.size);
 }
 
+// Thread wrapper so a download doesn't block the command prompt
+static void *download_thread(void *arg)
+{
+    char *name = arg;
+    command_get(name);
+    free(name);
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Configuration                                                       */
+/* ------------------------------------------------------------------ */
+
 // Read configuration files for this peer.
+//   clientThreadConfig.cfg: tracker port, tracker IP, refresh seconds
+//   serverThreadConfig.cfg: own listening port, shared folder
+// Values may be on separate lines (as in the spec) or one line.
 static int config(void)
 {
     // Load tracker connection and heartbeat interval settings
     FILE *f =
         fopen("clientThreadConfig.cfg", "r");
 
-    if (!f ||
-        fscanf(f, "%d %63s %d",
-               &tracker_port,
-               tracker_ip,
-               &refresh_seconds) != 3)
+    int fields = f ? fscanf(f, "%d %63s %d",
+                            &tracker_port,
+                            tracker_ip,
+                            &refresh_seconds)
+                   : 0;
+
+    if (f)
+        fclose(f);
+
+    if (fields < 2)
     {
-
         fprintf(stderr,
-                "Missing clientThreadConfig.cfg\n");
-
-        if (f)
-            fclose(f);
-
+                "Missing/invalid clientThreadConfig.cfg "
+                "(tracker port, tracker IP, refresh seconds)\n");
         return 1;
     }
 
-    fclose(f);
+    // Refresh interval is optional; the spec default is 15 minutes
+    if (fields == 2)
+        refresh_seconds = DEFAULT_REFRESH_SECONDS;
 
     // Load local listening port and shared directory path
     f = fopen("serverThreadConfig.cfg", "r");
@@ -930,7 +1141,8 @@ static int config(void)
     {
 
         fprintf(stderr,
-                "Missing serverThreadConfig.cfg\n");
+                "Missing/invalid serverThreadConfig.cfg "
+                "(listen port, shared folder)\n");
 
         if (f)
             fclose(f);
@@ -947,7 +1159,7 @@ static int config(void)
         own_port > 65535 ||
         refresh_seconds < 1)
     {
-
+        fprintf(stderr, "Invalid port or refresh value in config files\n");
         return 1;
     }
 
@@ -958,15 +1170,171 @@ static int config(void)
     return 0;
 }
 
-// Peer command-line interface.
+/* ------------------------------------------------------------------ */
+/* Interactive peer                                                    */
+/* ------------------------------------------------------------------ */
+
+static void print_help(void)
+{
+    pthread_mutex_lock(&out_lock);
+    printf("Commands (angle brackets optional):\n"
+           "  REQ LIST                       list tracker files\n"
+           "  GET FILE.track                 get tracker file, then download FILE\n"
+           "  createtracker FILE SIZE DESC MD5 IP PORT   send as typed\n"
+           "  updatetracker FILE START END IP PORT        send as typed\n"
+           "  share FILE [description]       createtracker for a file in %s/\n"
+           "  help | quit\n",
+           shared);
+    fflush(stdout);
+    pthread_mutex_unlock(&out_lock);
+}
+
+// Run one typed command. Returns 1 when the user asked to quit.
+static int handle_command(char *line)
+{
+    // Trim whitespace and an optional surrounding <...>
+    while (isspace((unsigned char)*line))
+        line++;
+    size_t n = strlen(line);
+    while (n && isspace((unsigned char)line[n - 1]))
+        line[--n] = 0;
+    if (n >= 2 && line[0] == '<' && line[n - 1] == '>')
+    {
+        line[n - 1] = 0;
+        line++;
+        while (isspace((unsigned char)*line))
+            line++;
+    }
+    if (!*line)
+        return 0;
+
+    char word[32] = "", arg1[160] = "", arg2[32] = "";
+    int count = sscanf(line, "%31s %159s %31s", word, arg1, arg2);
+
+    if (!strcasecmp(word, "quit") || !strcasecmp(word, "exit"))
+        return 1;
+
+    if (!strcasecmp(word, "help"))
+    {
+        print_help();
+    }
+    else if ((!strcasecmp(word, "REQ") && count >= 2 &&
+              !strcasecmp(arg1, "LIST")) ||
+             !strcasecmp(word, "list"))
+    {
+        command_list();
+    }
+    else if (!strcasecmp(word, "GET") && count >= 2)
+    {
+        // Download in the background so the prompt stays usable
+        pthread_t t;
+        char *name = strdup(arg1);
+        if (!name || pthread_create(&t, NULL, download_thread, name))
+        {
+            say_err("could not start download thread\n");
+            free(name);
+        }
+        else
+        {
+            pthread_detach(t);
+        }
+    }
+    else if (!strcmp(word, "createtracker") ||
+             !strcmp(word, "updatetracker"))
+    {
+        command_raw(line);
+    }
+    else if (!strcasecmp(word, "share") && count >= 2)
+    {
+        // Everything after the file name is the description
+        const char *desc = line + strlen(word);
+        while (isspace((unsigned char)*desc))
+            desc++;
+        desc += strlen(arg1);
+        while (isspace((unsigned char)*desc))
+            desc++;
+        command_share(arg1, desc);
+    }
+    else
+    {
+        say_err("unknown command \"%s\" (type help)\n", line);
+    }
+
+    return 0;
+}
+
+// ./peer with no arguments: server thread + heartbeat + command prompt
+static int run_peer(void)
+{
+    static int listener;
+
+    listener = listen_on(own_port);
+    if (listener < 0)
+    {
+        say_err("cannot listen on port %d (%s)\n",
+                own_port, strerror(errno));
+        return 1;
+    }
+
+    pthread_t server;
+    if (pthread_create(&server, NULL, serve_loop, &listener))
+    {
+        say_err("could not start server thread\n");
+        return 1;
+    }
+    pthread_detach(server);
+
+    start_heartbeat();
+
+    struct sigaction sa = {0};
+    sa.sa_handler = on_terminate;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+
+    say("started; serving %s/ on port %d; tracker %s:%d; "
+        "refresh every %d s\n",
+        shared, own_port, tracker_ip, tracker_port, refresh_seconds);
+
+    int interactive = isatty(STDIN_FILENO);
+    if (interactive)
+        print_help();
+
+    char *line = NULL;
+    size_t cap = 0;
+
+    while (getline(&line, &cap, stdin) >= 0)
+    {
+        if (handle_command(line))
+            break;
+    }
+
+    // stdin closed by a script (not a quit): keep sharing until killed
+    if (!interactive && feof(stdin))
+    {
+        free(line);
+        while (1)
+            pause();
+    }
+
+    free(line);
+    printf("%s", bye_line);
+    return 0;
+}
+
+// Peer entry point.
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
 
+    init_name();
+
     if (config())
         return 1;
 
-    // Dispatch subcommands
+    if (argc == 1)
+        return run_peer();
+
+    // One-shot subcommands (used by run_local_demo.sh)
     if (argc == 2 &&
         !strcmp(argv[1], "serve"))
     {
@@ -981,11 +1349,11 @@ int main(int argc, char **argv)
         return command_list();
     }
 
-    if (argc == 3 &&
+    if ((argc == 3 || argc == 4) &&
         !strcmp(argv[1], "share"))
     {
 
-        return command_share(argv[2]);
+        return command_share(argv[2], argc == 4 ? argv[3] : NULL);
     }
 
     if (argc == 3 &&
@@ -1014,9 +1382,9 @@ int main(int argc, char **argv)
     }
 
     fprintf(stderr,
-            "Usage: ./peer serve | share FILE | "
-            "list | info FILE.track | "
-            "get FILE | update FILE START END\n");
+            "Usage: ./peer                 (interactive peer)\n"
+            "       ./peer serve | list | share FILE [DESC] | "
+            "info FILE.track | get FILE | update FILE START END\n");
 
     return 1;
 }

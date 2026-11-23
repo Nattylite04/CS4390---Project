@@ -1,5 +1,36 @@
 # CS4390---Project
 
+## Running (Stage 1: single-process peer)
+
+```bash
+make                # builds ./tracker and peer1/peer, peer2/peer, peer3/peer
+./tracker           # reads sconfig: <port> <torrents dir> [dead-peer timeout s]
+cd peer1 && ./peer  # one long-running peer: file server thread + heartbeat + prompt
+```
+
+Each peer folder holds two config files, one value per line:
+
+- `clientThreadConfig.cfg`: tracker port, tracker IP, updatetracker interval in seconds (900 if omitted)
+- `serverThreadConfig.cfg`: this peer's listening port, shared folder name
+
+Commands typed at a running peer (angle brackets optional):
+
+| Command | What it does |
+| --- | --- |
+| `REQ LIST` | Ask the tracker for its tracker files |
+| `GET file.track` | Fetch and verify the tracker file, then download `file` in the background |
+| `createtracker file size desc md5 ip port` | Send exactly as typed |
+| `updatetracker file start end ip port` | Send exactly as typed |
+| `share file [description]` | Compute size/MD5 and send createtracker for a file in `shared/` (falls back to updatetracker if the tracker file exists) |
+| `help`, `quit` | |
+
+Every line is printed as `PeerN: ...`; the name comes from the folder (or `PEER_NAME`).
+Ctrl-C / `kill` prints `PeerN terminated`. When stdin is piped from a script and ends,
+the peer keeps serving until it is killed. For two machines, set `PEER_ADVERTISE_IP=<LAN IP>`.
+
+The old one-shot forms (`./peer serve | list | share FILE [DESC] | get FILE | update FILE S E`)
+still work and are used by `make demo`.
+
 Hey guys, I've finished writing the main project code and organizing the folder structure. I've also pushed the code to our GitHub.
 
 **What I've completed:**

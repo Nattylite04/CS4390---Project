@@ -6,3 +6,7 @@ demo_logs/
 /peer1/peer
 /peer2/peer
 /peer3/peer
+
+# Runtime state (tracker files, peer download caches)
+/torrents/*.track
+/peer*/cache/
