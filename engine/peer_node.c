@@ -4,28 +4,57 @@
 #include <stdarg.h>
 
 /*
- * Peer program.
+ * Peer program (CS4390 P2P project).
  *
  * Running ./peer with no arguments starts ONE long-lived peer process:
- *   - a server thread that answers chunk requests from other peers,
- *   - a heartbeat thread that sends updatetracker for shared files every
- *     refresh period (clientThreadConfig.cfg),
- *   - a command prompt on stdin for manual testing (REQ LIST, GET x.track,
- *     createtracker ..., updatetracker ..., plus share/help/quit helpers).
- *     Each download runs in its own thread so the prompt stays usable.
+ *   - a server thread that answers chunk requests from other peers
+ *     (one worker thread per connection, max 1024 bytes per request),
+ *   - a heartbeat thread that, every refresh period, sends updatetracker
+ *     for every shared file and re-checks unfinished downloads,
+ *   - a command prompt on stdin (REQ LIST, GET x.track, UPDATE, createtracker,
+ *     updatetracker, share, help, quit) for manual testing,
+ *   - one thread per active download, which itself runs N worker threads.
+ *
+ * Download strategy (spec "Peer Program"):
+ *   1. the file is split into fixed-size segments (transferConfig.cfg),
+ *   2. segments are taken sequentially (lowest missing index first),
+ *   3. for each segment the peer holding it with the NEWEST timestamp is
+ *      used; peers that refuse connections are skipped,
+ *   4. only after a whole segment is on disk is it recorded in the progress
+ *      file (cache/<file>.progress) and announced with updatetracker.
+ * A download survives crashes: on start-up the peer looks in cache/ for
+ * unfinished files and fetches only the missing segments.
  *
  * The old one-shot subcommands (./peer serve | share | list | get ...) are
- * kept so run_local_demo.sh keeps working.
+ * kept for run_quick_test.sh.
  */
 
 #define DEFAULT_REFRESH_SECONDS 900 /* spec: 15 minutes by default */
+#define DEFAULT_SEGMENT_SIZE 65536  /* bytes; a multiple of CHUNK_MAX */
+#define DEFAULT_THREADS 4           /* worker threads per download */
+#define DEFAULT_RETRY_SECONDS 10    /* wait before re-asking the tracker */
+#define MAX_THREADS 16
+#define MAX_DOWNLOADS 16
+#define MAX_DEAD 64
+#define MAX_MD5_RETRIES 3
+#define UPLOAD_QUIET_SECONDS 10     /* see note_upload */
 
-// Global peer configuration settings
+/* ------------------------------------------------------------------ */
+/* Configuration and global state                                      */
+/* ------------------------------------------------------------------ */
+
+// clientThreadConfig.cfg / serverThreadConfig.cfg
 static char tracker_ip[64];
 static int tracker_port;
 static int own_port;
 static int refresh_seconds;
 static char shared[256];
+
+// transferConfig.cfg (optional; these defaults apply when it's missing)
+static int segment_size = DEFAULT_SEGMENT_SIZE;
+static int download_threads = DEFAULT_THREADS;
+static int retry_seconds = DEFAULT_RETRY_SECONDS;
+static int upload_delay_ms = 0; // pause before sending each chunk (demo pacing)
 
 // Name printed in front of every log line, e.g. "Peer1". Taken from the
 // PEER_NAME environment variable, or else from the folder the peer runs in.
@@ -40,6 +69,10 @@ static pthread_mutex_t ip_lock = PTHREAD_MUTEX_INITIALIZER;
 
 // Keeps lines from different threads from being mixed together on screen
 static pthread_mutex_t out_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// 1 while this process runs a file server; partial files are only
+// announced to the tracker when other peers can actually fetch them
+static int serving = 0;
 
 // Metadata for a single peer hosting a file range
 typedef struct
@@ -58,28 +91,58 @@ typedef struct
     int count;
 } file_info;
 
-// Thread-safe work queue for parallel chunk downloads
+// A peer that refused or dropped our connection. It is skipped until the
+// tracker shows a newer timestamp for it (i.e. it came back and updated).
 typedef struct
 {
-    file_info *info;
-    int output;
-    size_t next_chunk, total_chunks;
-    int failures;
-    pthread_mutex_t queue_lock;
-} chunk_queue;
+    char ip[64];
+    int port;
+    long long stamp;
+} dead_peer;
 
-// Arguments passed to each download worker thread
+// One file this peer is downloading. Shared by the download thread, its
+// workers, the file server (to know which segments it may hand out) and
+// the heartbeat. Every field is protected by dl_lock.
 typedef struct
 {
-    chunk_queue *queue;
-    int worker_no;
-} worker_arg;
+    int used;
+    char name[160];
+    char hash[33];
+    long long size;
+    int seg_size, nseg;   // nseg == 0 until the tracker file is read
+    unsigned char *done;  // done[i] == 1 once segment i is on disk
+    long long advertised; // bytes 0..advertised already told to tracker
+    dead_peer dead[MAX_DEAD];
+    int ndead;
+} download_t;
 
-// Socket descriptor wrapper for incoming peer connections
+static download_t downloads[MAX_DOWNLOADS];
+static pthread_mutex_t dl_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// Serialises updatetracker calls for partial files, so a smaller range
+// can never overwrite a larger one at the tracker
+static pthread_mutex_t adv_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// Segment states inside one download round
+enum
+{
+    SEG_TODO = 0,    // not on disk, nobody working on it
+    SEG_TAKEN = 1,   // a worker is fetching it
+    SEG_NOPEER = 2,  // no reachable peer has it (this round)
+    SEG_DONE = 3     // on disk
+};
+
+// One pass over the missing segments using one tracker snapshot
 typedef struct
 {
-    int fd;
-} service_job;
+    download_t *d;
+    const file_info *info;
+    int fd;              // output file in the shared folder
+    char self_ip[64];    // to avoid downloading from ourselves
+    unsigned char *state;
+    int completed;       // segments finished this round
+    pthread_mutex_t lock;
+} round_t;
 
 /* ------------------------------------------------------------------ */
 /* Logging                                                             */
@@ -104,8 +167,9 @@ static void say_err(const char *fmt, ...)
     va_list ap;
     va_start(ap, fmt);
     pthread_mutex_lock(&out_lock);
-    fprintf(stderr, "%s: ", peer_name);
+    fprintf(stderr, "%s%s: ", color(RED), peer_name);
     vfprintf(stderr, fmt, ap);
+    fprintf(stderr, "%s", color(PLAIN));
     pthread_mutex_unlock(&out_lock);
     va_end(ap);
 }
@@ -153,7 +217,8 @@ static void init_name(void)
 }
 
 // Ctrl-C or kill: print "PeerN terminated" and stop.
-// Only async-signal-safe calls (write, _exit) are allowed here.
+// Only async-signal-safe calls (write, _exit) are allowed here. Progress
+// files are written atomically, so stopping at any moment is safe.
 static void on_terminate(int sig)
 {
     (void)sig;
@@ -278,8 +343,9 @@ static int tracker_request(
     return 0;
 }
 
-// Update the byte range available at this peer.
-static int command_update(
+// Tell the tracker this peer holds bytes first..last of a file.
+// Logged as one line: request -> reply.
+static int tracker_update(
     const char *name, long long first, long long last)
 {
     if (!good_name(name) ||
@@ -298,15 +364,19 @@ static int command_update(
              "<updatetracker %s %lld %lld %s %d>\n",
              name, first, last, ip, own_port);
 
-    say("updatetracker %s %lld %lld %s %d\n",
-        name, first, last, ip, own_port);
-
     if (tracker_request(req, &reply))
         return 1;
 
-    say_reply(reply);
+    // Strip the trailing newline so request and reply fit on one line
+    char *nl = strchr(reply, '\n');
+    if (nl)
+        *nl = 0;
 
     int ok = strstr(reply, " succ>") != NULL;
+
+    // Short form when it worked, the tracker's exact reply when it didn't
+    say("updatetracker %s %lld %lld %s %d -> %s\n",
+        name, first, last, ip, own_port, ok ? "succ" : reply);
 
     free(reply);
     return ok ? 0 : 1;
@@ -374,7 +444,7 @@ static int command_share(const char *name, const char *description)
     if (exists)
     {
         say("tracker file already exists; registering as a seed\n");
-        return command_update(name, 0, (long long)st.st_size);
+        return tracker_update(name, 0, (long long)st.st_size);
     }
 
     return ok ? 0 : 1;
@@ -412,9 +482,10 @@ static int command_raw(const char *line)
     return 0;
 }
 
-// Download, verify and parse a tracker file.
+// Download, verify (MD5) and parse a tracker file, and save it in cache/.
+// quiet = 1 for the periodic re-checks done during a download.
 static int get_tracker(
-    const char *filename, file_info *info)
+    const char *filename, file_info *info, int quiet)
 {
     char name[160];
 
@@ -442,7 +513,8 @@ static int get_tracker(
     snprintf(req, sizeof(req),
              "<GET %s.track>\n", name);
 
-    say("GET %s.track\n", name);
+    if (!quiet)
+        say("GET %s.track\n", name);
 
     if (tracker_request(req, &response))
         return 1;
@@ -490,7 +562,8 @@ static int get_tracker(
         return 1;
     }
 
-    // Parse file metadata headers and peer seed entries line by line
+    // Parse file metadata headers and peer seed entries line by line.
+    // Lines starting with # are comments and are ignored.
     char *save = NULL;
 
     for (char *line =
@@ -549,25 +622,8 @@ static int get_tracker(
         return 1;
     }
 
-    // Try seeds with newer timestamps first.
-    for (int i = 0; i < info->count; ++i)
-    {
-        for (int j = i + 1;
-             j < info->count; ++j)
-        {
-
-            if (info->seeds[j].stamp >
-                info->seeds[i].stamp)
-            {
-
-                seed tmp = info->seeds[i];
-                info->seeds[i] = info->seeds[j];
-                info->seeds[j] = tmp;
-            }
-        }
-    }
-
-    // Save a local copy of the verified .track file in cache/
+    // Save a local copy of the verified .track file in cache/. Its
+    // presence marks the download as unfinished until it completes.
     mkdir("cache", 0755);
 
     char cache_path[256];
@@ -583,161 +639,366 @@ static int get_tracker(
         fclose(f);
     }
 
-    say("%s.track verified (MD5 ok); %d seed(s), %lld bytes\n",
-        name, info->count, info->size);
+    if (!quiet)
+        say("%s.track received, MD5 ok; %d peer%s sharing this file\n",
+            name, info->count, info->count == 1 ? "" : "s");
 
     free(response);
     return 0;
 }
 
 /* ------------------------------------------------------------------ */
-/* Server side: answering other peers                                  */
+/* Download bookkeeping (registry + progress file)                     */
 /* ------------------------------------------------------------------ */
 
-// Handle one incoming file-chunk request.
-static void *handle_file_client(void *arg)
+// Find an active download by file name. Caller holds dl_lock.
+static download_t *dl_find(const char *name)
 {
-    service_job *job = arg;
-    int fd = job->fd;
-
-    free(job);
-
-    char request[LINE_MAX_LEN];
-
-    if (read_line(fd, request,
-                  sizeof(request)) <= 0)
-    {
-        close(fd);
-        return NULL;
-    }
-
-    // Parse and validate the requested filename, byte offset, and length
-    char name[160];
-    long long offset;
-    size_t length;
-
-    int ok = sscanf(
-                 request, "<GET %159s %lld %zu>",
-                 name, &offset, &length) == 3;
-
-    if (!ok ||
-        !good_name(name) ||
-        offset < 0 ||
-        length == 0 ||
-        length > CHUNK_MAX)
-    {
-        // Spec: chunk requests over 1024 bytes must get <GET invalid>
-        say("rejected chunk request \"%s\" (max %d bytes)\n",
-            request, CHUNK_MAX);
-
-        send_all(fd, "<GET invalid>\n",
-                 strlen("<GET invalid>\n"));
-
-        close(fd);
-        return NULL;
-    }
-
-    char path[512];
-
-    snprintf(path, sizeof(path),
-             "%s/%s", shared, name);
-
-    int file = open(path, O_RDONLY);
-
-    if (file < 0)
-    {
-        send_all(fd, "<GET missing>\n",
-                 strlen("<GET missing>\n"));
-
-        close(fd);
-        return NULL;
-    }
-
-    // Read requested slice from disk without altering file offset
-    unsigned char bytes[CHUNK_MAX];
-
-    ssize_t n = pread(
-        file, bytes, length, (off_t)offset);
-
-    close(file);
-
-    // Send data header followed by raw chunk bytes
-    if (n != (ssize_t)length)
-    {
-        send_all(fd, "<GET missing>\n",
-                 strlen("<GET missing>\n"));
-    }
-    else
-    {
-        char header[64];
-
-        snprintf(header, sizeof(header),
-                 "DATA %zu\n", length);
-
-        if (!send_all(
-                fd, header, strlen(header)))
-        {
-
-            send_all(fd, bytes, length);
-        }
-    }
-
-    close(fd);
+    for (int i = 0; i < MAX_DOWNLOADS; ++i)
+        if (downloads[i].used && !strcmp(downloads[i].name, name))
+            return &downloads[i];
     return NULL;
 }
 
-// Periodically update the tracker with shared files.
-static void *heartbeat(void *unused)
+// Reserve a registry slot for a new download; NULL if it is already
+// running or every slot is busy
+static download_t *dl_claim(const char *name, int *already)
 {
-    (void)unused;
+    download_t *slot = NULL;
 
-    while (1)
+    pthread_mutex_lock(&dl_lock);
+    *already = dl_find(name) != NULL;
+    for (int i = 0; !*already && i < MAX_DOWNLOADS; ++i)
     {
-        sleep((unsigned)refresh_seconds);
-
-        DIR *d = opendir(shared);
-
-        if (!d)
-            continue;
-
-        // Scan shared directory and refresh tracker status for each file
-        struct dirent *entry;
-
-        while ((entry = readdir(d)))
+        if (!downloads[i].used)
         {
-            if (!good_name(entry->d_name))
-                continue;
+            slot = &downloads[i];
+            memset(slot, 0, sizeof(*slot));
+            slot->used = 1;
+            snprintf(slot->name, sizeof(slot->name), "%s", name);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&dl_lock);
 
-            // A file with a cached tracker is still downloading. Its size
-            // on disk is pre-allocated, so it must not be advertised as
-            // complete here (segment updates are sent by the downloader).
-            char cache_path[256];
-            snprintf(cache_path, sizeof(cache_path),
-                     "cache/%s.track", entry->d_name);
-            if (!access(cache_path, F_OK))
-                continue;
+    return slot;
+}
 
-            char path[512];
+// Free a registry slot when its download ends
+static void dl_release(download_t *d)
+{
+    pthread_mutex_lock(&dl_lock);
+    free(d->done);
+    memset(d, 0, sizeof(*d));
+    pthread_mutex_unlock(&dl_lock);
+}
 
-            snprintf(path, sizeof(path),
-                     "%s/%s", shared,
-                     entry->d_name);
+// Bytes 0..N that are on disk with no gap. Caller holds dl_lock.
+static long long prefix_bytes(const download_t *d)
+{
+    int k = 0;
+    while (k < d->nseg && d->done[k])
+        k++;
+    long long bytes = (long long)k * d->seg_size;
+    return bytes > d->size ? d->size : bytes;
+}
 
-            struct stat st;
+// Number of segments still missing. Caller holds dl_lock.
+static int missing_segments(const download_t *d)
+{
+    int missing = 0;
+    for (int i = 0; i < d->nseg; ++i)
+        missing += !d->done[i];
+    return missing;
+}
 
-            if (!stat(path, &st) &&
-                S_ISREG(st.st_mode))
-            {
+static void progress_path(char out[256], const char *name)
+{
+    snprintf(out, 256, "cache/%s.progress", name);
+}
 
-                command_update(
-                    entry->d_name,
-                    0, (long long)st.st_size);
-            }
+// Write cache/<file>.progress ("the record file"): a header line with
+// size, segment size and MD5, then one '0'/'1' per segment.
+// Written to a temp file and renamed, so a crash never leaves half a file.
+static void save_progress(download_t *d)
+{
+    char path[256], tmp[300];
+    progress_path(path, d->name);
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+
+    pthread_mutex_lock(&dl_lock);
+    size_t cap = (size_t)d->nseg + 128;
+    char *buf = malloc(cap);
+    if (!buf)
+    {
+        pthread_mutex_unlock(&dl_lock);
+        return;
+    }
+    int len = snprintf(buf, cap, "%lld %d %s\n",
+                       d->size, d->seg_size, d->hash);
+    for (int i = 0; i < d->nseg; ++i)
+        buf[len++] = d->done[i] ? '1' : '0';
+    buf[len++] = '\n';
+    pthread_mutex_unlock(&dl_lock);
+
+    FILE *f = fopen(tmp, "w");
+    if (f)
+    {
+        int ok = fwrite(buf, 1, (size_t)len, f) == (size_t)len;
+        ok = (fclose(f) == 0) && ok;
+        if (ok)
+            rename(tmp, path);
+        else
+            unlink(tmp);
+    }
+    free(buf);
+}
+
+// Load a progress file left by an earlier run (crash or shutdown).
+// It is ignored unless it describes the same file and segment size.
+// Returns the number of segments already on disk.
+static int load_progress(download_t *d)
+{
+    char path[256];
+    progress_path(path, d->name);
+
+    size_t bytes = 0;
+    char *text = load_text(path, &bytes);
+    if (!text)
+        return 0;
+
+    long long size = -1;
+    int seg = 0, have = 0;
+    char hash[33] = "";
+    char *bits = strchr(text, '\n');
+
+    pthread_mutex_lock(&dl_lock);
+    if (bits &&
+        sscanf(text, "%lld %d %32s", &size, &seg, hash) == 3 &&
+        size == d->size && seg == d->seg_size && !strcmp(hash, d->hash))
+    {
+        bits++;
+        for (int i = 0; i < d->nseg && bits[i] && bits[i] != '\n'; ++i)
+        {
+            d->done[i] = bits[i] == '1';
+            have += d->done[i];
+        }
+    }
+    pthread_mutex_unlock(&dl_lock);
+
+    free(text);
+    return have;
+}
+
+// Tell the tracker how much of a file we hold, if it grew since the last
+// time (only after whole segments, per the spec). The complete file is
+// announced by run_download instead, once its MD5 has been checked.
+static void advertise_progress(download_t *d)
+{
+    if (!serving)
+        return;
+
+    pthread_mutex_lock(&adv_lock);
+
+    char name[160];
+    pthread_mutex_lock(&dl_lock);
+    long long have = prefix_bytes(d);
+    int changed = have > d->advertised && have < d->size;
+    if (changed)
+        d->advertised = have;
+    snprintf(name, sizeof(name), "%s", d->name);
+    pthread_mutex_unlock(&dl_lock);
+
+    if (changed)
+        tracker_update(name, 0, have);
+
+    pthread_mutex_unlock(&adv_lock);
+}
+
+// Is a peer on our "gone" list (and not seen alive since)? Holds dl_lock.
+static int is_dead(const download_t *d, const seed *s)
+{
+    for (int i = 0; i < d->ndead; ++i)
+        if (d->dead[i].port == s->port &&
+            !strcmp(d->dead[i].ip, s->ip) &&
+            s->stamp <= d->dead[i].stamp)
+            return 1;
+    return 0;
+}
+
+// Remember that a peer refused our connection. Returns 1 if it was new.
+static int mark_dead(download_t *d, const seed *s)
+{
+    int added = 0;
+
+    pthread_mutex_lock(&dl_lock);
+    if (!is_dead(d, s))
+    {
+        int slot = d->ndead < MAX_DEAD ? d->ndead++ : MAX_DEAD - 1;
+        snprintf(d->dead[slot].ip, sizeof(d->dead[slot].ip), "%s", s->ip);
+        d->dead[slot].port = s->port;
+        d->dead[slot].stamp = s->stamp;
+        added = 1;
+    }
+    pthread_mutex_unlock(&dl_lock);
+
+    return added;
+}
+
+/* ------------------------------------------------------------------ */
+/* Server side: answering other peers                                  */
+/* ------------------------------------------------------------------ */
+
+// May we hand out bytes offset..offset+length of this file? A file that
+// is still downloading only serves the segments already on disk.
+static int range_ready(const char *name, long long offset, size_t length)
+{
+    int ready = 1;
+
+    pthread_mutex_lock(&dl_lock);
+    download_t *d = dl_find(name);
+    if (d)
+    {
+        if (!d->nseg)
+        {
+            ready = 0;
+        }
+        else
+        {
+            long long a = offset / d->seg_size;
+            long long b = (offset + (long long)length - 1) / d->seg_size;
+            for (long long i = a; i <= b && ready; ++i)
+                if (i >= d->nseg || !d->done[i])
+                    ready = 0;
+        }
+    }
+    else
+    {
+        // Unfinished file from an earlier run that isn't resumed yet
+        char cache_path[256];
+        snprintf(cache_path, sizeof(cache_path), "cache/%s.track", name);
+        if (!access(cache_path, F_OK))
+            ready = 0;
+    }
+    pthread_mutex_unlock(&dl_lock);
+
+    return ready;
+}
+
+// Print one line when another peer starts downloading a file from us. One
+// download is many connections, so stay quiet while the same address keeps
+// asking for the same file.
+static void note_upload(const char *ip, const char *name)
+{
+    static struct
+    {
+        char ip[64], name[160];
+        time_t last;
+    } uploads[16];
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+
+    time_t now = time(NULL);
+    int slot = 0, quiet = 0;
+
+    pthread_mutex_lock(&lock);
+    for (int i = 0; i < 16; ++i)
+    {
+        if (!strcmp(uploads[i].ip, ip) && !strcmp(uploads[i].name, name))
+        {
+            slot = i;
+            quiet = now - uploads[i].last < UPLOAD_QUIET_SECONDS;
+            break;
+        }
+        if (uploads[i].last < uploads[slot].last)
+            slot = i; // otherwise reuse the oldest entry
+    }
+    snprintf(uploads[slot].ip, sizeof(uploads[slot].ip), "%s", ip);
+    snprintf(uploads[slot].name, sizeof(uploads[slot].name), "%s", name);
+    uploads[slot].last = now;
+    pthread_mutex_unlock(&lock);
+
+    if (!quiet)
+        say("sending %s to %s\n", name, ip);
+}
+
+// Handle one connection from another peer. It may send several chunk
+// requests in a row ("<GET file offset length>"); each one is answered
+// with "DATA n" + n bytes, or <GET invalid> / <GET missing>.
+static void *handle_file_client(void *arg)
+{
+    int fd = *(int *)arg;
+    free(arg);
+
+    char request[LINE_MAX_LEN];
+
+    char client_ip[64] = "unknown";
+    struct sockaddr_in client;
+    socklen_t client_len = sizeof(client);
+    if (!getpeername(fd, (struct sockaddr *)&client, &client_len))
+        inet_ntop(AF_INET, &client.sin_addr, client_ip, sizeof(client_ip));
+
+    while (read_line(fd, request, sizeof(request)) > 0)
+    {
+        // Parse and validate the requested filename, byte offset, and length
+        char name[160];
+        long long offset;
+        size_t length;
+
+        int ok = sscanf(
+                     request, "<GET %159s %lld %zu>",
+                     name, &offset, &length) == 3;
+
+        if (!ok ||
+            !good_name(name) ||
+            offset < 0 ||
+            length == 0 ||
+            length > CHUNK_MAX)
+        {
+            // Spec: chunk requests over 1024 bytes must get <GET invalid>
+            say("rejected chunk request \"%s\" (max %d bytes)\n",
+                request, CHUNK_MAX);
+            send_all(fd, "<GET invalid>\n", strlen("<GET invalid>\n"));
+            break;
         }
 
-        closedir(d);
+        char path[512];
+        snprintf(path, sizeof(path), "%s/%s", shared, name);
+
+        int file = range_ready(name, offset, length)
+                       ? open(path, O_RDONLY)
+                       : -1;
+
+        if (file < 0)
+        {
+            send_all(fd, "<GET missing>\n", strlen("<GET missing>\n"));
+            break;
+        }
+
+        note_upload(client_ip, name);
+
+        // Optional pacing (transferConfig.cfg upload_delay_ms), used by the
+        // final demo so the large file takes long enough to download
+        if (upload_delay_ms > 0)
+            usleep((useconds_t)upload_delay_ms * 1000);
+
+        // Build "DATA n\n" + the bytes in one buffer and send it with one
+        // call. The slice is read with pread (no shared file offset).
+        unsigned char reply[64 + CHUNK_MAX];
+        int head = snprintf((char *)reply, 64, "DATA %zu\n", length);
+        ssize_t n = pread(file, reply + head, length, (off_t)offset);
+        close(file);
+
+        if (n != (ssize_t)length)
+        {
+            send_all(fd, "<GET missing>\n", strlen("<GET missing>\n"));
+            break;
+        }
+
+        if (send_all(fd, reply, (size_t)head + length))
+            break;
     }
 
+    close(fd);
     return NULL;
 }
 
@@ -759,8 +1020,10 @@ static void *serve_loop(void *arg)
             continue;
         }
 
-        service_job *job =
-            malloc(sizeof(*job));
+        // an idle or stuck downloader must not hold a thread forever
+        set_io_timeout(fd);
+
+        int *job = malloc(sizeof(*job));
 
         if (!job)
         {
@@ -768,21 +1031,580 @@ static void *serve_loop(void *arg)
             continue;
         }
 
-        job->fd = fd;
+        *job = fd;
 
         pthread_t thread;
 
-        if (pthread_create(
-                &thread, NULL,
-                handle_file_client, job))
+        if (pthread_create(&thread, NULL, handle_file_client, job))
         {
-
             close(fd);
             free(job);
             continue;
         }
 
         pthread_detach(thread);
+    }
+
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Client side: downloading                                            */
+/* ------------------------------------------------------------------ */
+
+// Fetch bytes first..last of a file from one peer over one connection,
+// in chunks of at most 1024 bytes, writing each at its offset on disk.
+// Returns 0 on success, -1 if the peer can't be reached, -2 if it failed
+// part-way (dropped connection, <GET missing>, timeout...).
+static int fetch_segment(const seed *s, const char *name,
+                         long long first, long long last, int output)
+{
+    int fd = connect_to(s->ip, s->port);
+    if (fd < 0)
+        return -1;
+
+    unsigned char buffer[CHUNK_MAX];
+    char req[256], head[64];
+
+    for (long long off = first; off < last;)
+    {
+        size_t length = last - off >= CHUNK_MAX ? CHUNK_MAX
+                                                : (size_t)(last - off);
+
+        snprintf(req, sizeof(req), "<GET %s %lld %zu>\n", name, off, length);
+
+        size_t announced = 0;
+        if (send_all(fd, req, strlen(req)) ||
+            read_line(fd, head, sizeof(head)) <= 0 ||
+            sscanf(head, "DATA %zu", &announced) != 1 ||
+            announced != length)
+        {
+            close(fd);
+            return -2;
+        }
+
+        // Receive the exact byte count into memory
+        size_t got = 0;
+        while (got < length)
+        {
+            ssize_t n = recv(fd, buffer + got, length - got, 0);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0)
+            {
+                close(fd);
+                return -2;
+            }
+            got += (size_t)n;
+        }
+
+        // Write the chunk directly to its offset in the output file
+        size_t written = 0;
+        while (written < length)
+        {
+            ssize_t n = pwrite(output, buffer + written, length - written,
+                               (off_t)(off + (long long)written));
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0)
+            {
+                close(fd);
+                return -2;
+            }
+            written += (size_t)n;
+        }
+
+        off += (long long)length;
+    }
+
+    close(fd);
+    return 0;
+}
+
+// Choose who to download bytes first..last from: a listed peer that holds
+// the whole range, isn't us, isn't known to be gone, hasn't been tried for
+// this segment yet; among those, the one with the newest timestamp.
+static int pick_seed(round_t *r, long long first, long long last,
+                     const unsigned char *tried)
+{
+    const file_info *info = r->info;
+    int best = -1;
+
+    pthread_mutex_lock(&dl_lock);
+    for (int i = 0; i < info->count; ++i)
+    {
+        const seed *s = &info->seeds[i];
+
+        if (tried[i] ||
+            s->first > first || s->last < last ||
+            (s->port == own_port && !strcmp(s->ip, r->self_ip)) ||
+            is_dead(r->d, s))
+            continue;
+
+        if (best < 0 || s->stamp > info->seeds[best].stamp)
+            best = i;
+    }
+    pthread_mutex_unlock(&dl_lock);
+
+    return best;
+}
+
+// Worker thread: repeatedly take the lowest missing segment (sequential
+// selection), download it from the best peer, fall back to the next best
+// peer on failure, then record it and tell the tracker.
+static void *segment_worker(void *arg)
+{
+    round_t *r = arg;
+    download_t *d = r->d;
+    const file_info *info = r->info;
+
+    while (1)
+    {
+        // Claim the next segment nobody is working on
+        int seg = -1;
+        pthread_mutex_lock(&r->lock);
+        for (int i = 0; i < d->nseg; ++i)
+        {
+            if (r->state[i] == SEG_TODO)
+            {
+                r->state[i] = SEG_TAKEN;
+                seg = i;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&r->lock);
+
+        if (seg < 0)
+            break;
+
+        long long first = (long long)seg * d->seg_size;
+        long long last = first + d->seg_size;
+        if (last > d->size)
+            last = d->size;
+
+        unsigned char tried[MAX_SEEDS] = {0};
+        int ok = 0;
+
+        while (!ok)
+        {
+            int pick = pick_seed(r, first, last, tried);
+            if (pick < 0)
+                break;
+            tried[pick] = 1;
+
+            const seed *s = &info->seeds[pick];
+            say("downloading %lld to %lld bytes of %s from %s %d (%d/%d)\n",
+                first, last, d->name, s->ip, s->port, seg + 1, d->nseg);
+
+            int rc = fetch_segment(s, d->name, first, last, r->fd);
+            if (rc == 0)
+            {
+                ok = 1;
+            }
+            else if (mark_dead(d, s))
+            {
+                // Skip this peer until the tracker shows it updated again
+                if (rc == -1)
+                    say("cannot connect to %s %d (peer gone); "
+                        "using other peers\n", s->ip, s->port);
+                else
+                    say("lost %s %d part-way through a segment; "
+                        "using other peers\n", s->ip, s->port);
+            }
+        }
+
+        if (ok)
+        {
+            pthread_mutex_lock(&dl_lock);
+            d->done[seg] = 1;
+            pthread_mutex_unlock(&dl_lock);
+
+            pthread_mutex_lock(&r->lock);
+            r->state[seg] = SEG_DONE;
+            r->completed++;
+            pthread_mutex_unlock(&r->lock);
+
+            // Record first, then announce: never advertise unsaved data
+            save_progress(d);
+            advertise_progress(d);
+        }
+        else
+        {
+            pthread_mutex_lock(&r->lock);
+            r->state[seg] = SEG_NOPEER;
+            pthread_mutex_unlock(&r->lock);
+        }
+    }
+
+    return NULL;
+}
+
+// Run worker threads over every missing segment once, using the peers in
+// one tracker snapshot. Returns the number of segments completed.
+static int run_round(download_t *d, const file_info *info, int fd)
+{
+    round_t r = {.d = d, .info = info, .fd = fd};
+    pthread_mutex_init(&r.lock, NULL);
+    local_ip(r.self_ip);
+
+    r.state = calloc((size_t)d->nseg + 1, 1);
+    if (!r.state)
+        return 0;
+
+    pthread_mutex_lock(&dl_lock);
+    for (int i = 0; i < d->nseg; ++i)
+        r.state[i] = d->done[i] ? SEG_DONE : SEG_TODO;
+    pthread_mutex_unlock(&dl_lock);
+
+    // Each thread fetches different (mutually exclusive) segments, usually
+    // from different peers; they write straight into the same output file
+    pthread_t ids[MAX_THREADS];
+    int started = 0;
+    for (int i = 0; i < download_threads; ++i)
+    {
+        if (pthread_create(&ids[i], NULL, segment_worker, &r))
+            break;
+        started++;
+    }
+    if (!started)
+        segment_worker(&r); // could not start threads: do it ourselves
+
+    for (int i = 0; i < started; ++i)
+        pthread_join(ids[i], NULL);
+
+    free(r.state);
+    pthread_mutex_destroy(&r.lock);
+    return r.completed;
+}
+
+// Download one file completely: get the tracker file, set up (or resume)
+// the progress record, run rounds until every segment is on disk, then
+// check the MD5, clean up cache/ and register as a full seed.
+// Keeps re-asking the tracker while some segments have no live source.
+static int run_download(const char *requested)
+{
+    char name[160];
+    snprintf(name, sizeof(name), "%s", requested);
+    size_t n = strlen(name);
+    if (n > 6 && !strcmp(name + n - 6, ".track"))
+        name[n - 6] = 0;
+
+    if (!good_name(name))
+    {
+        say_err("bad file name: %s\n", requested);
+        return 1;
+    }
+
+    char path[512], cache_track[256], progress[256];
+    snprintf(path, sizeof(path), "%s/%s", shared, name);
+    snprintf(cache_track, sizeof(cache_track), "cache/%s.track", name);
+    progress_path(progress, name);
+
+    // A file in shared/ without an unfinished marker is already complete
+    if (access(cache_track, F_OK) && !access(path, F_OK))
+    {
+        say("already have %s; nothing to download\n", name);
+        return 0;
+    }
+
+    int already = 0;
+    download_t *d = dl_claim(name, &already);
+    if (!d)
+    {
+        if (already)
+            say("%s is already downloading\n", name);
+        else
+            say_err("too many downloads at once; try %s later\n", name);
+        return already ? 0 : 1;
+    }
+
+    file_info *info = malloc(sizeof(*info));
+    if (!info)
+    {
+        dl_release(d);
+        return 1;
+    }
+
+    int fd = -1, rounds = 0, result = 1, last_missing = -1, md5_failures = 0;
+    char actual[33] = "";
+
+    while (1)
+    {
+        // Always work from the latest tracker file: other peers' ranges
+        // grow as they download, and dead peers drop out
+        if (get_tracker(name, info, rounds > 0))
+        {
+            // Nothing cached and the tracker doesn't know it: give up
+            if (rounds == 0 && access(cache_track, F_OK))
+                break;
+            rounds++;
+            sleep((unsigned)retry_seconds);
+            continue;
+        }
+
+        if (fd < 0)
+        {
+            // First successful tracker read: size the record and the file
+            int nseg = (int)((info->size + segment_size - 1) / segment_size);
+
+            pthread_mutex_lock(&dl_lock);
+            snprintf(d->hash, sizeof(d->hash), "%s", info->hash);
+            d->size = info->size;
+            d->seg_size = segment_size;
+            d->done = calloc((size_t)nseg + 1, 1);
+            d->nseg = d->done ? nseg : 0;
+            pthread_mutex_unlock(&dl_lock);
+
+            if (!d->done)
+                break;
+
+            // Open without truncating: an earlier run may have left data
+            fd = open(path, O_CREAT | O_RDWR, 0644);
+            struct stat st;
+            if (fd < 0 || fstat(fd, &st) ||
+                (st.st_size != info->size &&
+                 ftruncate(fd, (off_t)info->size)))
+            {
+                say_err("cannot write %s (%s)\n", path, strerror(errno));
+                break;
+            }
+
+            int have = load_progress(d);
+            if (have)
+                say("resuming %s: %d of %d segments already downloaded\n",
+                    name, have, nseg);
+
+            say("%s is %lld bytes: %d segment%s, %d threads\n",
+                name, info->size, nseg, nseg == 1 ? "" : "s",
+                download_threads);
+
+            // Announce what we already have (after a resume)
+            advertise_progress(d);
+        }
+        else if (info->size != d->size || strcmp(info->hash, d->hash))
+        {
+            say_err("tracker now describes a different %s; stopping\n", name);
+            break;
+        }
+
+        int got = run_round(d, info, fd);
+        rounds++;
+
+        pthread_mutex_lock(&dl_lock);
+        int missing = missing_segments(d);
+        int nseg = d->nseg;
+        pthread_mutex_unlock(&dl_lock);
+
+        if (!missing)
+        {
+            // Every segment is here: the whole file must match its MD5
+            if (!md5_file(path, actual) && !strcmp(actual, d->hash))
+            {
+                result = 0;
+                break;
+            }
+
+            if (++md5_failures >= MAX_MD5_RETRIES)
+            {
+                say_err("%s failed its MD5 check %d times; giving up\n",
+                        name, md5_failures);
+                break;
+            }
+
+            say_err("%s failed its MD5 check; downloading it again\n", name);
+            pthread_mutex_lock(&dl_lock);
+            memset(d->done, 0, (size_t)d->nseg);
+            d->advertised = 0;
+            pthread_mutex_unlock(&dl_lock);
+            save_progress(d);
+            continue;
+        }
+
+        if (got == 0)
+        {
+            // No progress: nobody reachable has the next segments yet
+            if (missing != last_missing)
+                say("%s: %d of %d segments still missing and no live peer "
+                    "has them; asking the tracker again every %d s\n",
+                    name, missing, nseg, retry_seconds);
+            last_missing = missing;
+            sleep((unsigned)retry_seconds);
+        }
+        else
+        {
+            last_missing = -1;
+            sleep(1); // let other peers report their new segments
+        }
+    }
+
+    if (fd >= 0)
+        close(fd);
+
+    long long size = d->size;
+    free(info);
+
+    if (result == 0)
+    {
+        // Finished: drop the cached tracker file and the record
+        unlink(cache_track);
+        unlink(progress);
+        dl_release(d);
+
+        say("%sFile %s download complete (%lld bytes); MD5 match %s%s\n",
+            color(GREEN), name, size, actual, color(PLAIN));
+
+        // Now a full seed for this file
+        pthread_mutex_lock(&adv_lock);
+        tracker_update(name, 0, size);
+        pthread_mutex_unlock(&adv_lock);
+    }
+    else
+    {
+        dl_release(d);
+    }
+
+    return result;
+}
+
+// Thread wrapper so a download doesn't block the command prompt
+static void *download_thread(void *arg)
+{
+    char *name = arg;
+    run_download(name);
+    free(name);
+    return NULL;
+}
+
+// Start a download in the background
+static void start_download(const char *name)
+{
+    pthread_t t;
+    char *copy = strdup(name);
+
+    if (!copy || pthread_create(&t, NULL, download_thread, copy))
+    {
+        say_err("could not start download thread for %s\n", name);
+        free(copy);
+        return;
+    }
+    pthread_detach(t);
+}
+
+// Restart every unfinished download found in cache/ that isn't running
+// (spec: on start-up and after each refresh period, only for files that
+// are still incomplete)
+static void resume_unfinished(const char *why)
+{
+    DIR *dir = opendir("cache");
+    if (!dir)
+        return;
+
+    struct dirent *e;
+    while ((e = readdir(dir)))
+    {
+        size_t n = strlen(e->d_name);
+        if (n <= 6 || strcmp(e->d_name + n - 6, ".track"))
+            continue;
+
+        char name[160];
+        snprintf(name, sizeof(name), "%.*s", (int)(n - 6), e->d_name);
+        if (!good_name(name))
+            continue;
+
+        pthread_mutex_lock(&dl_lock);
+        int active = dl_find(name) != NULL;
+        pthread_mutex_unlock(&dl_lock);
+
+        if (!active)
+        {
+            say("%s %s; fetching the missing parts\n", why, name);
+            start_download(name);
+        }
+    }
+    closedir(dir);
+}
+
+/* ------------------------------------------------------------------ */
+/* Heartbeat                                                           */
+/* ------------------------------------------------------------------ */
+
+// Send updatetracker for the files we hold: complete ones, and the part we
+// have so far of unfinished ones. only = one file name, or NULL for all.
+// Returns the number of files announced.
+static int announce_files(const char *only)
+{
+    int sent = 0;
+
+    // Files still downloading. adv_lock is held from reading the size until
+    // the tracker has it, so an older size never replaces a newer one.
+    for (int i = 0; i < MAX_DOWNLOADS; ++i)
+    {
+        char name[160] = "";
+        long long have = 0;
+
+        pthread_mutex_lock(&adv_lock);
+        pthread_mutex_lock(&dl_lock);
+        if (downloads[i].used && downloads[i].nseg)
+        {
+            snprintf(name, sizeof(name), "%s", downloads[i].name);
+            have = prefix_bytes(&downloads[i]);
+        }
+        pthread_mutex_unlock(&dl_lock);
+
+        if (have > 0 && (!only || !strcmp(only, name)))
+        {
+            tracker_update(name, 0, have);
+            sent++;
+        }
+        pthread_mutex_unlock(&adv_lock);
+    }
+
+    // Complete files in the shared folder
+    DIR *d = opendir(shared);
+    if (!d)
+        return sent;
+
+    struct dirent *entry;
+    while ((entry = readdir(d)))
+    {
+        // hidden files such as .gitkeep are not shared
+        if (entry->d_name[0] == '.' || !good_name(entry->d_name) ||
+            (only && strcmp(only, entry->d_name)))
+            continue;
+
+        // A cached tracker file means it's still downloading; its size
+        // on disk is pre-allocated, so it isn't announced as complete
+        char path[600], cache_path[300];
+        snprintf(cache_path, sizeof(cache_path),
+                 "cache/%s.track", entry->d_name);
+        if (!access(cache_path, F_OK))
+            continue;
+
+        snprintf(path, sizeof(path), "%s/%s", shared, entry->d_name);
+
+        struct stat st;
+        if (!stat(path, &st) && S_ISREG(st.st_mode))
+        {
+            tracker_update(entry->d_name, 0, (long long)st.st_size);
+            sent++;
+        }
+    }
+
+    closedir(d);
+    return sent;
+}
+
+// Every refresh period: refresh our tracker entries so the tracker keeps us
+// listed, and restart any unfinished download that stopped.
+static void *heartbeat(void *unused)
+{
+    (void)unused;
+
+    while (1)
+    {
+        sleep((unsigned)refresh_seconds);
+        resume_unfinished("still incomplete:");
+        announce_files(NULL);
     }
 
     return NULL;
@@ -799,13 +1621,12 @@ static void start_heartbeat(void)
         say_err("could not start heartbeat thread\n");
 }
 
-// One-shot "serve" mode: file server + heartbeat in the foreground.
-static int command_serve(void)
+// Open the listening socket and run the file server in a thread
+static int start_server(void)
 {
     static int listener;
 
     listener = listen_on(own_port);
-
     if (listener < 0)
     {
         say_err("cannot listen on port %d (%s)\n",
@@ -813,293 +1634,65 @@ static int command_serve(void)
         return 1;
     }
 
-    start_heartbeat();
+    pthread_t server;
+    if (pthread_create(&server, NULL, serve_loop, &listener))
+    {
+        say_err("could not start server thread\n");
+        return 1;
+    }
+    pthread_detach(server);
 
-    say("serving folder %s/ on port %d\n", shared, own_port);
-
-    serve_loop(&listener);
+    serving = 1;
     return 0;
-}
-
-/* ------------------------------------------------------------------ */
-/* Client side: downloading                                            */
-/* ------------------------------------------------------------------ */
-
-// Download one chunk from a selected seed.
-static int receive_chunk(
-    const seed *s,
-    const file_info *info,
-    long long offset,
-    size_t length,
-    int output)
-{
-    int fd = connect_to(s->ip, s->port);
-
-    if (fd < 0)
-        return -1;
-
-    // Request chunk and verify response header matches expected size
-    char req[256], head[64];
-
-    snprintf(req, sizeof(req),
-             "<GET %s %lld %zu>\n",
-             info->name, offset, length);
-
-    if (send_all(fd, req, strlen(req)) ||
-        read_line(fd, head, sizeof(head)) <= 0)
-    {
-
-        close(fd);
-        return -1;
-    }
-
-    size_t announced;
-
-    if (sscanf(head, "DATA %zu",
-               &announced) != 1 ||
-        announced != length)
-    {
-
-        close(fd);
-        return -1;
-    }
-
-    // Receive the exact byte count into memory
-    unsigned char buffer[CHUNK_MAX];
-    size_t got = 0;
-
-    while (got < length)
-    {
-        ssize_t n = recv(
-            fd, buffer + got,
-            length - got, 0);
-
-        if (n < 0 && errno == EINTR)
-            continue;
-
-        if (n <= 0)
-        {
-            close(fd);
-            return -1;
-        }
-
-        got += (size_t)n;
-    }
-
-    close(fd);
-
-    // Write downloaded chunk directly to its target offset on disk
-    size_t written = 0;
-
-    while (written < length)
-    {
-        ssize_t n = pwrite(
-            output,
-            buffer + written,
-            length - written,
-            (off_t)(offset +
-                    (long long)written));
-
-        if (n < 0 && errno == EINTR)
-            continue;
-
-        if (n <= 0)
-            return -1;
-
-        written += (size_t)n;
-    }
-
-    return 0;
-}
-
-// Worker threads take the next available chunk.
-static void *download_worker(void *arg)
-{
-    worker_arg *a = arg;
-    chunk_queue *q = a->queue;
-
-    int completed = 0, errors = 0;
-
-    while (1)
-    {
-        // Atomically claim the next chunk index from the shared queue
-        pthread_mutex_lock(&q->queue_lock);
-
-        size_t chunk = q->next_chunk++;
-
-        pthread_mutex_unlock(&q->queue_lock);
-
-        if (chunk >= q->total_chunks)
-            break;
-
-        long long offset =
-            (long long)chunk * CHUNK_MAX;
-
-        size_t length =
-            q->info->size - offset >= CHUNK_MAX ? CHUNK_MAX : (size_t)(q->info->size - offset);
-
-        int success = 0;
-
-        // Iterate through seeds until one serves the needed byte range
-        for (int i = 0;
-             i < q->info->count; ++i)
-        {
-
-            const seed *s =
-                &q->info->seeds[i];
-
-            if (s->first > offset ||
-                s->last <
-                    offset + (long long)length)
-            {
-
-                continue;
-            }
-
-            if (!receive_chunk(
-                    s, q->info,
-                    offset, length, q->output))
-            {
-
-                success = 1;
-                break;
-            }
-        }
-
-        if (success)
-            completed++;
-        else
-            errors++;
-    }
-
-    // Record total chunk failures before exiting
-    pthread_mutex_lock(&q->queue_lock);
-    q->failures += errors;
-    pthread_mutex_unlock(&q->queue_lock);
-
-    say("worker %d finished: %d chunk(s), %d error(s)\n",
-        a->worker_no, completed, errors);
-
-    return NULL;
-}
-
-// Get the tracker file, then download the file using 4 workers.
-static int command_get(const char *name)
-{
-    file_info info;
-
-    if (get_tracker(name, &info))
-        return 1;
-
-    if (!info.count)
-    {
-        say_err("no seed is available for %s\n", info.name);
-        return 1;
-    }
-
-    // Create and pre-allocate the destination file in the shared folder
-    char path[512];
-
-    snprintf(path, sizeof(path),
-             "%s/%s", shared, info.name);
-
-    int output = open(
-        path, O_CREAT | O_TRUNC | O_RDWR, 0644);
-
-    if (output < 0 ||
-        ftruncate(output, (off_t)info.size))
-    {
-        say_err("cannot write %s (%s)\n", path, strerror(errno));
-
-        if (output >= 0)
-            close(output);
-
-        return 1;
-    }
-
-    // Initialize shared chunk queue and spawn 4 worker threads
-    chunk_queue q = {
-        .info = &info,
-        .output = output,
-        .next_chunk = 0,
-        .total_chunks = (size_t)((info.size + CHUNK_MAX - 1) /
-                                 CHUNK_MAX),
-        .failures = 0,
-        .queue_lock = PTHREAD_MUTEX_INITIALIZER};
-
-    pthread_t ids[4];
-    worker_arg args[4];
-
-    int started = 0;
-
-    say("downloading %s (%lld bytes) with 4 threads, %d-byte chunks\n",
-        info.name, info.size, CHUNK_MAX);
-
-    for (int i = 0; i < 4; ++i)
-    {
-        args[i] = (worker_arg){
-            .queue = &q,
-            .worker_no = i};
-
-        if (pthread_create(
-                &ids[i], NULL,
-                download_worker, &args[i]))
-        {
-
-            q.failures++;
-            break;
-        }
-
-        started++;
-    }
-
-    // Wait for all worker threads to finish
-    for (int i = 0; i < started; ++i)
-        pthread_join(ids[i], NULL);
-
-    pthread_mutex_destroy(&q.queue_lock);
-    close(output);
-
-    // Validate completed download against expected MD5 checksum
-    char actual[33];
-
-    if (q.failures ||
-        md5_file(path, actual) ||
-        strcmp(actual, info.hash))
-    {
-        say_err("download of %s FAILED (%d chunk error(s) or MD5 mismatch)\n",
-                info.name, q.failures);
-
-        return 1;
-    }
-
-    say("File %s download complete; MD5 match %s\n",
-        info.name, actual);
-
-    // Clean up cached tracker file and register as a new seed
-    char cache_path[256];
-
-    snprintf(cache_path, sizeof(cache_path),
-             "cache/%s.track", info.name);
-
-    unlink(cache_path);
-
-    return command_update(
-        info.name, 0, info.size);
-}
-
-// Thread wrapper so a download doesn't block the command prompt
-static void *download_thread(void *arg)
-{
-    char *name = arg;
-    command_get(name);
-    free(name);
-    return NULL;
 }
 
 /* ------------------------------------------------------------------ */
 /* Configuration                                                       */
 /* ------------------------------------------------------------------ */
+
+// Optional transferConfig.cfg: "key value" lines, # for comments.
+//   segment_size     bytes per segment (rounded down to a multiple of 1024)
+//   threads          worker threads per download
+//   retry_seconds    wait before re-asking the tracker when stuck
+//   upload_delay_ms  pause before sending each 1024-byte chunk
+static void read_transfer_config(void)
+{
+    FILE *f = fopen("transferConfig.cfg", "r");
+    if (f)
+    {
+        char line[256], key[64];
+        long value;
+
+        while (fgets(line, sizeof(line), f))
+        {
+            if (line[0] == '#' || sscanf(line, "%63s %ld", key, &value) != 2)
+                continue;
+
+            if (!strcmp(key, "segment_size"))
+                segment_size = (int)value;
+            else if (!strcmp(key, "threads"))
+                download_threads = (int)value;
+            else if (!strcmp(key, "retry_seconds"))
+                retry_seconds = (int)value;
+            else if (!strcmp(key, "upload_delay_ms"))
+                upload_delay_ms = (int)value;
+        }
+        fclose(f);
+    }
+
+    // Keep values sane
+    if (segment_size < CHUNK_MAX)
+        segment_size = CHUNK_MAX;
+    segment_size -= segment_size % CHUNK_MAX;
+    if (download_threads < 1)
+        download_threads = 1;
+    if (download_threads > MAX_THREADS)
+        download_threads = MAX_THREADS;
+    if (retry_seconds < 1)
+        retry_seconds = 1;
+    if (upload_delay_ms < 0)
+        upload_delay_ms = 0;
+}
 
 // Read configuration files for this peer.
 //   clientThreadConfig.cfg: tracker port, tracker IP, refresh seconds
@@ -1163,6 +1756,8 @@ static int config(void)
         return 1;
     }
 
+    read_transfer_config();
+
     // Ensure required working directories exist
     mkdir(shared, 0755);
     mkdir("cache", 0755);
@@ -1180,13 +1775,69 @@ static void print_help(void)
     printf("Commands (angle brackets optional):\n"
            "  REQ LIST                       list tracker files\n"
            "  GET FILE.track                 get tracker file, then download FILE\n"
+           "  UPDATE [FILE]                  tell the tracker what this peer has\n"
            "  createtracker FILE SIZE DESC MD5 IP PORT   send as typed\n"
            "  updatetracker FILE START END IP PORT        send as typed\n"
            "  share FILE [description]       createtracker for a file in %s/\n"
-           "  help | quit\n",
+           "  help | clear | quit\n",
            shared);
     fflush(stdout);
     pthread_mutex_unlock(&out_lock);
+}
+
+// updatetracker typed without values: show the format, and one line that is
+// correct for this peer (a complete file it really has)
+static void update_usage(void)
+{
+    say("usage: updatetracker FILE START END IP PORT\n");
+
+    DIR *dir = opendir(shared);
+    if (!dir)
+        return;
+
+    struct dirent *e;
+    while ((e = readdir(dir)))
+    {
+        if (e->d_name[0] == '.' || !good_name(e->d_name))
+            continue;
+
+        char path[600], cache_path[300], ip[64];
+        struct stat st;
+        snprintf(path, sizeof(path), "%s/%s", shared, e->d_name);
+        snprintf(cache_path, sizeof(cache_path), "cache/%s.track", e->d_name);
+
+        // a cached tracker file means the download isn't finished
+        if (stat(path, &st) || !S_ISREG(st.st_mode) ||
+            !access(cache_path, F_OK))
+            continue;
+
+        local_ip(ip);
+        say("example: updatetracker %s 0 %lld %s %d\n",
+            e->d_name, (long long)st.st_size, ip, own_port);
+        break;
+    }
+    closedir(dir);
+}
+
+// UPDATE [FILE]: send updatetracker with the byte range, IP and port filled
+// in, for one file or for everything this peer has
+static void command_update(const char *requested)
+{
+    char name[160];
+    snprintf(name, sizeof(name), "%s", requested);
+
+    // accept FILE.track too, like GET
+    size_t n = strlen(name);
+    if (n > 6 && !strcmp(name + n - 6, ".track"))
+        name[n - 6] = 0;
+
+    if (announce_files(*name ? name : NULL) == 0)
+    {
+        if (*name)
+            say_err("nothing to update: this peer does not have %s\n", name);
+        else
+            say_err("nothing to update: this peer has no files yet\n");
+    }
 }
 
 // Run one typed command. Returns 1 when the user asked to quit.
@@ -1218,6 +1869,33 @@ static int handle_command(char *line)
     {
         print_help();
     }
+    else if (!strcasecmp(word, "clear"))
+    {
+        pthread_mutex_lock(&out_lock);
+        clear_screen();
+        pthread_mutex_unlock(&out_lock);
+    }
+    else if (count == 1 && !strcmp(word, "updatetracker"))
+    {
+        update_usage();
+    }
+    else if (!strcasecmp(word, "UPDATE") && count <= 2)
+    {
+        command_update(arg1);
+    }
+    else if (!strcasecmp(word, "UPDATE"))
+    {
+        say("usage: UPDATE [FILE], or updatetracker FILE START END IP PORT\n");
+    }
+    else if (count == 1 && !strcmp(word, "createtracker"))
+    {
+        say("usage: createtracker FILE SIZE DESC MD5 IP PORT\n");
+        say("or: share FILE (fills in the rest for a file in %s/)\n", shared);
+    }
+    else if (count == 1 && !strcasecmp(word, "GET"))
+    {
+        say("usage: GET FILE.track (REQ LIST shows the files)\n");
+    }
     else if ((!strcasecmp(word, "REQ") && count >= 2 &&
               !strcasecmp(arg1, "LIST")) ||
              !strcasecmp(word, "list"))
@@ -1227,17 +1905,7 @@ static int handle_command(char *line)
     else if (!strcasecmp(word, "GET") && count >= 2)
     {
         // Download in the background so the prompt stays usable
-        pthread_t t;
-        char *name = strdup(arg1);
-        if (!name || pthread_create(&t, NULL, download_thread, name))
-        {
-            say_err("could not start download thread\n");
-            free(name);
-        }
-        else
-        {
-            pthread_detach(t);
-        }
+        start_download(arg1);
     }
     else if (!strcmp(word, "createtracker") ||
              !strcmp(word, "updatetracker"))
@@ -1263,26 +1931,11 @@ static int handle_command(char *line)
     return 0;
 }
 
-// ./peer with no arguments: server thread + heartbeat + command prompt
+// ./peer with no arguments: server thread + heartbeat + downloads + prompt
 static int run_peer(void)
 {
-    static int listener;
-
-    listener = listen_on(own_port);
-    if (listener < 0)
-    {
-        say_err("cannot listen on port %d (%s)\n",
-                own_port, strerror(errno));
+    if (start_server())
         return 1;
-    }
-
-    pthread_t server;
-    if (pthread_create(&server, NULL, serve_loop, &listener))
-    {
-        say_err("could not start server thread\n");
-        return 1;
-    }
-    pthread_detach(server);
 
     start_heartbeat();
 
@@ -1291,13 +1944,15 @@ static int run_peer(void)
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
 
-    say("started; serving %s/ on port %d; tracker %s:%d; "
-        "refresh every %d s\n",
-        shared, own_port, tracker_ip, tracker_port, refresh_seconds);
+    say("started; sharing %s/ on port %d, tracker at %s:%d\n",
+        shared, own_port, tracker_ip, tracker_port);
+
+    // Crash recovery: pick up any download a previous run didn't finish
+    resume_unfinished("found unfinished download");
 
     int interactive = isatty(STDIN_FILENO);
     if (interactive)
-        print_help();
+        say("type help to see all commands\n");
 
     char *line = NULL;
     size_t cap = 0;
@@ -1321,6 +1976,20 @@ static int run_peer(void)
     return 0;
 }
 
+// One-shot "serve" mode: file server + heartbeat in the foreground.
+static int command_serve(void)
+{
+    if (start_server())
+        return 1;
+
+    start_heartbeat();
+    say("serving folder %s/ on port %d\n", shared, own_port);
+
+    while (1)
+        pause();
+    return 0;
+}
+
 // Peer entry point.
 int main(int argc, char **argv)
 {
@@ -1334,7 +2003,7 @@ int main(int argc, char **argv)
     if (argc == 1)
         return run_peer();
 
-    // One-shot subcommands (used by run_local_demo.sh)
+    // One-shot subcommands (used by run_quick_test.sh)
     if (argc == 2 &&
         !strcmp(argv[1], "serve"))
     {
@@ -1361,21 +2030,21 @@ int main(int argc, char **argv)
     {
 
         file_info info;
-        return get_tracker(argv[2], &info);
+        return get_tracker(argv[2], &info, 0);
     }
 
     if (argc == 3 &&
         !strcmp(argv[1], "get"))
     {
 
-        return command_get(argv[2]);
+        return run_download(argv[2]);
     }
 
     if (argc == 5 &&
         !strcmp(argv[1], "update"))
     {
 
-        return command_update(
+        return tracker_update(
             argv[2],
             atoll(argv[3]),
             atoll(argv[4]));

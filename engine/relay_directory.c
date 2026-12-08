@@ -1,5 +1,6 @@
 
 #include "network_protocol.h"
+#include <stdarg.h>
 
 static char storage[256] = "torrents";
 static int port = 3490;
@@ -14,8 +15,229 @@ static pthread_mutex_t file_lock =
 typedef struct
 {
     int fd;
-    char who[64]; // "ip:port" of the peer that connected, just for printing
+    int number;   // 1 for the first connection's thread, 2 for the next...
+    char ip[64];  // address of the peer that connected, just for printing
 } client_job;
+
+// print one line with the time of day in front, so you can see when
+// everything happened. the lock keeps lines from different threads apart
+static pthread_mutex_t print_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void clock_text(time_t when, char out[16])
+{
+    struct tm tm;
+    localtime_r(&when, &tm);
+    strftime(out, 16, "%H:%M:%S", &tm);
+}
+
+static void tlog(const char *fmt, ...)
+{
+    char now[16];
+    va_list ap;
+
+    va_start(ap, fmt);
+    pthread_mutex_lock(&print_lock);
+    clock_text(time(NULL), now);
+    printf("[%s] ", now);
+    vprintf(fmt, ap);
+    pthread_mutex_unlock(&print_lock);
+    va_end(ap);
+}
+
+// who sent the request this thread is handling ("Peer2", or the ip if we
+// can't tell) and the thread's number. each thread has its own copy
+static __thread char sender[80];
+static __thread int thread_number;
+
+// one line per request: time, who, what they asked -> what we answered
+static void log_request(const char *fmt, ...)
+{
+    char text[512];
+    va_list ap;
+
+    va_start(ap, fmt);
+    vsnprintf(text, sizeof(text), fmt, ap);
+    va_end(ap);
+    tlog("%-6s %s  (thread %d)\n", sender, text, thread_number);
+}
+
+// every peer that has contacted us since the tracker started, for the
+// "connected" messages and the "peers" command. only used for display
+#define MAX_KNOWN 64
+#define FIRST_PEER_PORT 5001 // our configs: PeerN listens on 5001 + N - 1
+
+typedef struct
+{
+    char ip[64];
+    int port; // port it serves files on, 0 until it shares something
+    time_t first, last;
+} known_peer;
+
+static known_peer known[MAX_KNOWN];
+static int known_count = 0;
+static pthread_mutex_t known_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// "Peer2" for port 5002, "unnamed" if the port isn't one of ours
+static void name_of(int peer_port, char out[16])
+{
+    int n = peer_port - FIRST_PEER_PORT + 1;
+
+    if (n >= 1 && n <= 13)
+        snprintf(out, 16, "Peer%d", n);
+    else
+        snprintf(out, 16, "unnamed");
+}
+
+// add a peer to the table. caller holds known_lock
+static void add_known(const char *ip, int peer_port)
+{
+    if (known_count == MAX_KNOWN)
+        return;
+
+    known_peer *k = &known[known_count++];
+    snprintf(k->ip, sizeof(k->ip), "%s", ip);
+    k->port = peer_port;
+    k->first = k->last = time(NULL);
+}
+
+// a createtracker/updatetracker names its peer, so use that as the sender
+static void set_sender(const char *ip, int peer_port)
+{
+    char name[16];
+    name_of(peer_port, name);
+
+    if (!strcmp(name, "unnamed"))
+        snprintf(sender, sizeof(sender), "%s:%d", ip, peer_port);
+    else
+        snprintf(sender, sizeof(sender), "%s", name);
+}
+
+// some request came in from this ip. REQ LIST and GET don't say which peer
+// sent them, so we can only tell if there is one peer at that address
+static void note_contact(const char *ip)
+{
+    known_peer *match = NULL;
+    int matches = 0;
+
+    pthread_mutex_lock(&known_lock);
+    for (int i = 0; i < known_count; ++i)
+    {
+        if (!strcmp(known[i].ip, ip))
+        {
+            match = &known[i];
+            matches++;
+        }
+    }
+
+    snprintf(sender, sizeof(sender), "%s", ip);
+    if (matches == 1)
+    {
+        match->last = time(NULL);
+        if (match->port)
+            set_sender(ip, match->port);
+    }
+    if (matches == 0)
+        add_known(ip, 0);
+    pthread_mutex_unlock(&known_lock);
+}
+
+// a createtracker/updatetracker worked, so now we know the peer's port too
+static void note_peer(const char *ip, int peer_port)
+{
+    known_peer *match = NULL;
+    int is_new = 0;
+
+    pthread_mutex_lock(&known_lock);
+    for (int i = 0; i < known_count; ++i)
+    {
+        if (strcmp(known[i].ip, ip))
+            continue;
+        if (known[i].port == peer_port)
+        {
+            match = &known[i];
+            break;
+        }
+        if (known[i].port == 0)
+            match = &known[i];
+    }
+
+    if (match)
+    {
+        is_new = match->port == 0;
+        match->port = peer_port;
+        match->last = time(NULL);
+    }
+    else
+    {
+        is_new = 1;
+        add_known(ip, peer_port);
+    }
+    pthread_mutex_unlock(&known_lock);
+
+    if (is_new)
+    {
+        char name[16];
+        name_of(peer_port, name);
+        tlog("%s>>> %s CONNECTED from %s:%d%s\n",
+             color(GREEN), name, ip, peer_port, color(PLAIN));
+    }
+}
+
+static void print_peers(void)
+{
+    pthread_mutex_lock(&known_lock);
+    pthread_mutex_lock(&print_lock);
+
+    printf("\n%-8s  %-21s  %-15s  %s\n",
+           "Peer", "Address", "First connected", "Last request");
+
+    for (int i = 0; i < known_count; ++i)
+    {
+        const known_peer *k = &known[i];
+        char name[16] = "-", address[80], first[16], last[16];
+
+        snprintf(address, sizeof(address), "%.63s", k->ip);
+        if (k->port)
+        {
+            name_of(k->port, name);
+            snprintf(address, sizeof(address), "%.63s:%d", k->ip, k->port);
+        }
+        clock_text(k->first, first);
+        clock_text(k->last, last);
+
+        printf("%-8s  %-21s  %-15s  %s (%lld s ago)\n",
+               name, address, first, last,
+               (long long)(time(NULL) - k->last));
+    }
+
+    if (!known_count)
+        printf("no peers yet\n");
+    printf("\n");
+
+    pthread_mutex_unlock(&print_lock);
+    pthread_mutex_unlock(&known_lock);
+}
+
+// reads commands typed in the tracker window
+static void *keyboard_thread(void *unused)
+{
+    (void)unused;
+    char line[64];
+
+    while (fgets(line, sizeof(line), stdin))
+    {
+        char word[16] = "";
+        sscanf(line, "%15s", word);
+
+        if (!strcasecmp(word, "peers"))
+            print_peers();
+        else if (!strcasecmp(word, "clear"))
+            clear_screen();
+        else if (*word)
+            tlog("unknown command; type \"peers\" or \"clear\"\n");
+    }
+    return NULL;
+}
 
 static void answer(int fd, const char *text)
 {
@@ -43,6 +265,7 @@ static void create_record(int fd, const char *arg)
         peer_port < 1 || peer_port > 65535)
     {
         answer(fd, "<createtracker fail>\n");
+        log_request("createtracker -> fail (bad or missing values)");
         return;
     }
 
@@ -50,8 +273,11 @@ static void create_record(int fd, const char *arg)
     if (inet_pton(AF_INET, ip, &dummy) != 1)
     {
         answer(fd, "<createtracker fail>\n");
+        log_request("createtracker %s -> fail (bad ip address)", name);
         return;
     }
+
+    set_sender(ip, peer_port);
 
     char path[512];
     file_path(path, name);
@@ -67,6 +293,8 @@ static void create_record(int fd, const char *arg)
         pthread_mutex_unlock(&file_lock);
 
         answer(fd, already_exists ? "<createtracker ferr>\n" : "<createtracker fail>\n");
+        log_request("createtracker %s -> %s", name,
+                    already_exists ? "ferr (already exists)" : "fail");
         return;
     }
 
@@ -78,6 +306,7 @@ static void create_record(int fd, const char *arg)
         unlink(path);
         pthread_mutex_unlock(&file_lock);
         answer(fd, "<createtracker fail>\n");
+        log_request("createtracker %s -> fail", name);
         return;
     }
 
@@ -97,8 +326,11 @@ static void create_record(int fd, const char *arg)
 
     answer(fd, ok ? "<createtracker succ>\n" : "<createtracker fail>\n");
 
-    printf("[tracker] CREATE %s from %s:%d\n",
-           name, ip, peer_port);
+    if (ok)
+        note_peer(ip, peer_port);
+
+    log_request("createtracker %s (%lld bytes) -> %s",
+                name, size, ok ? "succ" : "fail");
 }
 
 static void update_record(
@@ -123,8 +355,11 @@ static void update_record(
                  "<updatetracker %s fail>\n",
                  good_name(first) ? first : "unknown");
         answer(fd, response);
+        log_request("updatetracker -> fail (bad or missing values)");
         return;
     }
+
+    set_sender(ip, peer_port);
 
     char path[512];
     file_path(path, name);
@@ -140,6 +375,7 @@ static void update_record(
         snprintf(response, sizeof(response),
                  "<updatetracker %s ferr>\n", name);
         answer(fd, response);
+        log_request("updatetracker %s -> ferr (no such tracker file)", name);
         return;
     }
 
@@ -152,12 +388,12 @@ static void update_record(
         snprintf(response, sizeof(response),
                  "<updatetracker %s fail>\n", name);
         answer(fd, response);
+        log_request("updatetracker %s -> fail", name);
         return;
     }
 
     char *save = NULL;
     long long now = (long long)time(NULL);
-    int removed = 0;
 
     for (char *line = strtok_r(raw, "\n", &save);
          line;
@@ -185,10 +421,9 @@ static void update_record(
         // out so nobody tries to download from it anymore
         if (fields == 5 && now - old_time > peer_timeout)
         {
-            printf("[tracker] removing dead peer %s:%d from %s.track "
+            tlog("removing dead peer %s:%d from %s.track "
                    "(no update for %lld sec)\n",
                    old_ip, old_port, name, now - old_time);
-            removed++;
             continue;
         }
 
@@ -210,9 +445,12 @@ static void update_record(
 
     answer(fd, response);
 
-    printf("[tracker] UPDATE %s from %s:%d (bytes %lld-%lld)%s\n",
-           name, ip, peer_port, start, end,
-           removed ? ", cleaned up dead peers" : "");
+    struct in_addr dummy;
+    if (ok && inet_pton(AF_INET, ip, &dummy) == 1)
+        note_peer(ip, peer_port);
+
+    log_request("updatetracker %s %lld %lld -> %s",
+                name, start, end, ok ? "succ" : "fail");
 }
 
 static void list_records(int fd)
@@ -302,7 +540,7 @@ static void list_records(int fd)
     answer(fd, "<REP LIST END>\n");
     pthread_mutex_unlock(&file_lock);
 
-    printf("[tracker] LIST sent %d tracker file(s)\n", count);
+    log_request("REQ LIST -> %d file%s", count, count == 1 ? "" : "s");
 }
 
 static void get_record(int fd, const char *arg)
@@ -312,6 +550,7 @@ static void get_record(int fd, const char *arg)
     if (sscanf(arg, "%159s", name) != 1)
     {
         answer(fd, "<REP GET ERROR>\n");
+        log_request("GET -> error (use GET filename.track)");
         return;
     }
 
@@ -321,6 +560,7 @@ static void get_record(int fd, const char *arg)
         strcmp(name + n - 6, ".track"))
     {
         answer(fd, "<REP GET ERROR>\n");
+        log_request("GET -> error (use GET filename.track)");
         return;
     }
 
@@ -329,6 +569,7 @@ static void get_record(int fd, const char *arg)
     if (!good_name(name))
     {
         answer(fd, "<REP GET ERROR>\n");
+        log_request("GET -> error (use GET filename.track)");
         return;
     }
 
@@ -344,7 +585,7 @@ static void get_record(int fd, const char *arg)
 
     if (!data)
     {
-        printf("[tracker] GET %s.track failed, no such tracker file\n", name);
+        log_request("GET %s.track -> error (no such tracker file)", name);
         answer(fd, "<REP GET ERROR>\n");
         return;
     }
@@ -361,7 +602,7 @@ static void get_record(int fd, const char *arg)
 
     answer(fd, tail);
 
-    printf("[tracker] GET %s.track\n", name);
+    log_request("GET %s.track -> sent", name);
     free(data);
 }
 
@@ -369,8 +610,9 @@ static void *client_thread(void *arg)
 {
     client_job *job = arg;
     int fd = job->fd;
-    char who[64];
-    snprintf(who, sizeof(who), "%s", job->who);
+    char from_ip[64];
+    snprintf(from_ip, sizeof(from_ip), "%s", job->ip);
+    thread_number = job->number;
 
     free(job);
 
@@ -378,10 +620,7 @@ static void *client_thread(void *arg)
 
     if (read_line(fd, line, sizeof(line)) > 0)
     {
-        // print which peer sent what, and which thread is handling it,
-        // so during the demo you can see different threads serving peers
-        printf("[tracker] thread %lu got \"%s\" from %s\n",
-               (unsigned long)pthread_self(), line, who);
+        note_contact(from_ip);
 
         size_t n = strlen(line);
 
@@ -415,7 +654,7 @@ static void *client_thread(void *arg)
         }
         else
         {
-            printf("[tracker] unknown command from %s\n", who);
+            log_request("unknown command \"%.60s\"", line);
             answer(fd, "<ERR UNKNOWN COMMAND>\n");
         }
     }
@@ -467,9 +706,22 @@ int main(void)
         return 1;
     }
 
-    printf("[tracker] listening on port %d; "
+    tlog("listening on port %d; "
            "directory %s/; dead peer timeout %lld sec\n",
            port, storage, peer_timeout);
+
+    // only read the keyboard when we're in the foreground of a terminal
+    // (the test scripts run the tracker in the background)
+    pthread_t keyboard;
+    if (isatty(STDIN_FILENO) &&
+        tcgetpgrp(STDIN_FILENO) == getpgrp() &&
+        pthread_create(&keyboard, NULL, keyboard_thread, NULL) == 0)
+    {
+        pthread_detach(keyboard);
+        tlog("type \"peers\" to see who has connected, \"clear\" to clear the screen\n");
+    }
+
+    int connections = 0;
 
     while (1)
     {
@@ -497,11 +749,12 @@ int main(void)
 
         job->fd = fd;
 
-        // save "ip:port" of whoever connected so the thread can print it
-        char ip_text[INET_ADDRSTRLEN] = "?";
-        inet_ntop(AF_INET, &peer_addr.sin_addr, ip_text, sizeof(ip_text));
-        snprintf(job->who, sizeof(job->who), "%s:%d",
-                 ip_text, ntohs(peer_addr.sin_port));
+        // a client that connects but never sends must not hold a thread forever
+        set_io_timeout(fd);
+
+        // save the address of whoever connected so the thread can print it
+        inet_ntop(AF_INET, &peer_addr.sin_addr, job->ip, sizeof(job->ip));
+        job->number = ++connections;
 
         pthread_t thread;
 

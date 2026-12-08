@@ -7,7 +7,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <openssl/evp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -16,14 +18,48 @@
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
 
-#define LINE_MAX_LEN 4096  
+#define LINE_MAX_LEN 4096
 #define TRACKER_MAX 131072
-#define CHUNK_MAX 1024
+#define CHUNK_MAX 1024          // spec: max data chunk per GET is 1024 bytes
 #define MAX_SEEDS 32
+#define CONNECT_TIMEOUT_MS 3000 // give up on an unreachable peer after 3 s
+#define IO_TIMEOUT_SEC 15       // a peer that stops answering is dropped
+
+// Screen colors, used only when the output is a terminal (not a log file)
+#define GREEN "\033[1;32m"
+#define RED "\033[1;31m"
+#define PLAIN "\033[0m"
+
+static inline const char *color(const char *code)
+{
+    return isatty(STDOUT_FILENO) ? code : "";
+}
+
+// Empty the terminal window and its scrollback ("clear" command)
+static inline void clear_screen(void)
+{
+    if (isatty(STDOUT_FILENO))
+        printf("\033[H\033[2J\033[3J");
+}
+
+// Make blocking reads/writes on a socket give up after IO_TIMEOUT_SEC,
+// so a peer that hangs cannot block one of our threads forever.
+// TCP_NODELAY sends each small request/reply at once instead of waiting
+// for the previous one to be acknowledged (Nagle), which otherwise adds
+// ~40 ms to every 1024-byte chunk exchange.
+static inline void set_io_timeout(int fd)
+{
+    struct timeval tv = {IO_TIMEOUT_SEC, 0};
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
+}
 // Validates a filename to prevent directory traversal and illegal characters
 static inline int good_name(const char *s)
 {
@@ -92,27 +128,65 @@ static inline ssize_t read_line(
     out[n] = '\0';
     return (ssize_t)n;
 }
-// Creates an outbound IPv4 TCP socket and connects to a target host/port
+// Creates an outbound IPv4 TCP socket and connects to a target host/port.
+// The connect gives up after CONNECT_TIMEOUT_MS (a peer listed in a stale
+// tracker file may be gone), and the socket gets read/write timeouts.
 static inline int connect_to(
     const char *ip, int port)
 {
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    // Convert IP string to network binary format
+    if (inet_pton(AF_INET, ip, &addr.sin_addr) != 1)
+    {
+        errno = EINVAL;
+        return -1;
+    }
+
     // Initialize TCP stream socket over IPv4
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0)
         return -1;
 
-    struct sockaddr_in addr = {0};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons((uint16_t)port);
-    // Convert IP string to network binary format, then initiate handshake 
-    if (inet_pton(AF_INET, ip, &addr.sin_addr) != 1 ||
-        connect(fd, (struct sockaddr *)&addr,
-                sizeof(addr)) < 0)
+    // Non-blocking connect so we can bound how long the handshake takes
+    int flags = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+    int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    if (rc < 0 && errno == EINPROGRESS)
     {
+        struct pollfd p = {.fd = fd, .events = POLLOUT};
+        rc = poll(&p, 1, CONNECT_TIMEOUT_MS);
+        if (rc == 1)
+        {
+            // Connected or failed: SO_ERROR tells which
+            int err = 0;
+            socklen_t len = sizeof(err);
+            getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len);
+            rc = err ? -1 : 0;
+            if (err)
+                errno = err;
+        }
+        else
+        {
+            if (rc == 0)
+                errno = ETIMEDOUT;
+            rc = -1;
+        }
+    }
+
+    if (rc < 0)
+    {
+        int saved = errno;
         close(fd);
+        errno = saved;
         return -1;
     }
 
+    // Back to blocking mode, with timeouts on every read/write
+    fcntl(fd, F_SETFL, flags);
+    set_io_timeout(fd);
     return fd;
 }
 // Initializes a TCP server listening socket bound to all local interfaces

@@ -1,87 +1,188 @@
-# CS4390---Project
+# CS4390 P2P File Sharing (BitTorrent-style)
 
-## Running (Stage 1: single-process peer)
+A multithreaded tracker server and peer program in C. Peers register files
+with the tracker, list and fetch tracker files, and download files in
+segments from several peers at once, while sharing what they already have.
+
+## Build
+
+Requirements (Ubuntu / WSL): `sudo apt install -y build-essential libssl-dev`
 
 ```bash
-make                # builds ./tracker and peer1/peer, peer2/peer, peer3/peer
-./tracker           # reads sconfig: <port> <torrents dir> [dead-peer timeout s]
-cd peer1 && ./peer  # one long-running peer: file server thread + heartbeat + prompt
+make            # builds ./tracker and copies the peer program into peer1/ .. peer3/
+make clean      # removes binaries, logs, caches, tracker files and demo files
 ```
 
-Each peer folder holds two config files, one value per line:
+## Quick checks
 
-- `clientThreadConfig.cfg`: tracker port, tracker IP, updatetracker interval in seconds (900 if omitted)
-- `serverThreadConfig.cfg`: this peer's listening port, shared folder name
+| Command | What it shows | Time |
+| --- | --- | --- |
+| `make test` | 1 seed, 2 downloaders with 4 threads each, MD5 match, `<GET invalid>` for a 2048-byte chunk | ~5 s |
+| `make demo` | Scripted spec timeline, 13 peers (see below) | 3 min |
+| `make demo-complete` | Same timeline with a 4.5 MB large file, so every peer finishes | ~2.5 min |
 
-Commands typed at a running peer (angle brackets optional):
+## In-class demo: four machines
+
+One tracker and three peers, each on its own machine, with commands typed live.
+`FourMachineDemoGuide.pdf` has the full setup (WSL networking, firewall, practice
+run, 5-minute script). Run one line per machine, tracker first:
+
+```bash
+bash run_live_demo.sh tracker               # machine 1
+bash run_live_demo.sh peer 1 <TRACKER_IP>   # machine 2, shares notes_small.txt (50 KB)
+bash run_live_demo.sh peer 2 <TRACKER_IP>   # machine 3, shares video_large.bin (4.5 MB)
+bash run_live_demo.sh peer 3 <TRACKER_IP>   # machine 4, shares photo_medium.bin (1 MB)
+bash run_live_demo.sh check <TRACKER_IP>    # second terminal on each peer machine: must say READY
+```
+
+Every peer uploads as well as downloads, so **all four machines need their ports open**
+(step 3 under "Two machines"). Each start removes old tracker files and old downloads of
+the demo files, registers the peer's own file, and prints commands ready to type with the
+right addresses. To restart without that reset, use `./tracker` or `cd peerN && ./peer`.
+Settings are in `demo_live.cfg`.
+
+## Scripted spec timeline (`make demo`)
+
+This runs up to 13 peers on one or two machines. It creates `peer4/` to `peer13/` when it
+starts, and `make clean` removes them. It is for testing; it does not meet the
+in-class requirement of four machines.
+
+
+`run_final_demo.sh` reads `demo.cfg` (one config file for every value, as the
+spec allows), writes each peer's config files, then runs the spec timeline:
+
+| Time | Action |
+| --- | --- |
+| 0 s | Tracker starts with an empty `torrents/`. Peer1 shares `notes_small.txt` (50 KB) and Peer2 shares `video_large.bin` (9 MB) with `createtracker`. |
+| 30 s | Peers 3-8 start. Each sends `REQ LIST`, then `GET` for both files. |
+| 1:30 | Peers 9-13 start the same way. Then Peer1 and Peer2 stop (`Peer1 terminated`). |
+| end | A table shows every downloader's state for both files, then everything stops. |
+
+Every line on screen is tagged with the elapsed time and the peer, e.g.
+`[ 41.3s] Peer5: downloading 131072 to 262144 bytes of video_large.bin from 127.0.0.1 5002 (2/72)`,
+where `(2/72)` is the segment number.
+Logs: `demo_logs/all.log`, `demo_logs/peerN.log`, `demo_logs/tracker.log`.
+
+**Spec timing conflict.** The spec asks for a large file that takes at least
+1:20 to download, but also stops Peer2 (its only full copy) at 1:30. Peers
+3-8 start at 0:30, so they can't finish before 1:50. With `make demo` they
+download about 60 s worth (~65%), keep sharing it with peers 9-13, and report
+that the rest has no live source. `make demo-complete` uses a 4.5 MB large
+file (about 50 s) so peers 3-8 finish before 1:30 and peers 9-13 then
+download it entirely from them. Pick the one your TA expects; both show
+multi-peer downloads and dead-peer handling.
+
+## Running peers by hand
+
+```bash
+./tracker                 # reads sconfig: <port> <torrents dir> [dead-peer timeout s]
+cd peer1 && ./peer        # one long-running peer; type commands at the prompt
+```
 
 | Command | What it does |
 | --- | --- |
-| `REQ LIST` | Ask the tracker for its tracker files |
-| `GET file.track` | Fetch and verify the tracker file, then download `file` in the background |
-| `createtracker file size desc md5 ip port` | Send exactly as typed |
-| `updatetracker file start end ip port` | Send exactly as typed |
-| `share file [description]` | Compute size/MD5 and send createtracker for a file in `shared/` (falls back to updatetracker if the tracker file exists) |
-| `help`, `quit` | |
+| `REQ LIST` | List the tracker's files |
+| `GET file.track` | Fetch and MD5-check the tracker file, then download `file` in the background |
+| `UPDATE [file]` | `updatetracker` with the byte range, IP and port filled in, for one file or everything this peer has |
+| `createtracker file size desc md5 ip port` | Sent to the tracker exactly as typed |
+| `updatetracker file start end ip port` | Sent to the tracker exactly as typed |
+| `share file [description]` | `createtracker` for a file in `shared/` (computes size and MD5) |
+| `help`, `clear`, `quit` | `clear` empties the window |
 
-Every line is printed as `PeerN: ...`; the name comes from the folder (or `PEER_NAME`).
-Ctrl-C / `kill` prints `PeerN terminated`. When stdin is piped from a script and ends,
-the peer keeps serving until it is killed. For two machines, set `PEER_ADVERTISE_IP=<LAN IP>`.
+Angle brackets are optional (`<REQ LIST>` works too). Ctrl-C prints `PeerN terminated`.
 
-The old one-shot forms (`./peer serve | list | share FILE [DESC] | get FILE | update FILE S E`)
-still work and are used by `make demo`.
+In the tracker window, type `peers` to list every peer that has contacted the tracker since
+it started, with its address, first connection and last request. New peers are also announced
+as they arrive (`>>> Peer2 CONNECTED from ...`). Every request is one line: time, peer, command,
+result, and the number of the thread that handled it. `clear` empties the window.
+Peers connect only for the length of a request, so the tracker cannot see one quit; its
+"last request" time just stops changing. `PeerN` is worked out from the port (5001 = Peer1).
 
-Hey guys, I've finished writing the main project code and organizing the folder structure. I've also pushed the code to our GitHub.
+## Two machines (scripted timeline)
 
-**What I've completed:**
-- Created the tracker server code (`relay_directory.c`).
-- Created the peer communication and file transfer code (`peer_node.c`).
-- Created the shared networking functions (`network_protocol.h`).
-- Implemented multithreading in the tracker and peer downloader.
-- Created the Makefile for compiling the project.
-- Organized the project into `engine`, `peer1`, `peer2`, `peer3`, and `torrents` folders.
+Machine A runs the tracker and the two seeds; machine B runs peers 3-13.
 
-**What still needs to be done for the November 11 midterm:**
+1. **Same network.** Campus Wi-Fi often blocks device-to-device traffic; a phone hotspot works.
+2. **Find A's IP** (`hostname -I`). On Windows + WSL2, first enable mirrored networking so
+   other machines can reach WSL: put this in `C:\Users\<you>\.wslconfig`, then run `wsl --shutdown`
+   in PowerShell and reopen Ubuntu.
+   ```ini
+   [wsl2]
+   networkingMode=mirrored
+   ```
+3. **Open A's ports** (PowerShell as Administrator on A; B needs no inbound ports):
+   ```powershell
+   New-NetFirewallRule -DisplayName "CS4390 P2P" -Direction Inbound -Protocol TCP -LocalPort 3490,5001-5013 -Action Allow
+   Set-NetFirewallHyperVVMSetting -Name '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}' -DefaultInboundAction Allow
+   ```
+4. **Check from B:** `nc -vz <A_IP> 3490` should say "succeeded" (once A is running).
+5. **Start both within a few seconds of each other** (the `complete` pair uses the 4.5 MB large
+   file so every download finishes; `make demo-seeds` / `make demo-downloaders` use the exact
+   spec timing instead):
+   ```bash
+   # machine A                                         # machine B
+   make demo-complete-seeds TRACKER_IP=<A_IP>          make demo-complete-downloaders TRACKER_IP=<A_IP>
+   ```
+   Machine B prints the summary table; machine A keeps the tracker up until 4:00.
+   Use A's real IP on A too, never 127.0.0.1: peers put their own address in the tracker
+   file, and it must be one that B can reach. If a peer advertises the wrong address
+   (several network cards), add `ADVERTISE_IP=<that machine's IP>` to the make command.
 
-1. **Compile and test the code.** Make sure the tracker and peer programs run correctly. Fix any compilation or runtime errors and complete any configuration needed to run them.
+For a manual two-machine test instead: `make configs TRACKER_IP=<A_IP>` on both machines,
+run `./tracker` and `cd peer1 && ./peer` (then `share somefile`) on A, and
+`cd peer3 && ./peer` (then `REQ LIST`, `GET somefile.track`) on B.
 
-2. **Verify multithreading.** Make sure the implementation actually runs multiple threads and capture screenshots showing the relevant code and execution.
+## Configuration files
 
-3. **Demonstrate file transfer between two separate computers.** Make sure one machine can send a file to another successfully. Take screenshots showing the successful transfer.
+| File | Contents |
+| --- | --- |
+| `sconfig` | tracker port, tracker folder (`torrents`), dead-peer timeout in seconds |
+| `peerN/clientThreadConfig.cfg` | tracker port, tracker IP, updatetracker interval in seconds (900) |
+| `peerN/serverThreadConfig.cfg` | this peer's listening port, shared folder |
+| `peerN/transferConfig.cfg` | optional: `segment_size`, `threads`, `retry_seconds`, `upload_delay_ms` |
+| `demo.cfg`, `demo_complete.cfg`, `demo_live.cfg` | demo settings (the demo scripts write the files above from them) |
 
-4. **Complete the 1–2 page midterm report.** The report must include:
-   - What we've completed so far.
-   - What still needs to be completed.
-   - Each group member's actual contributions.
-   - Group member names sorted alphabetically by last name.
-   - Screenshots of the code and working implementation.
+## Design
 
-5. **Submit the report through Canvas by November 11.**
+**Tracker** (`engine/relay_directory.c`). The main thread accepts connections and
+hands each one to a new detached worker thread, which answers one command
+(`REQ LIST`, `GET x.track`, `createtracker`, `updatetracker`) and closes the
+connection. Tracker files live in `torrents/<file>.track` in the spec's format; one
+mutex protects them. `updatetracker` adds or refreshes the sender's line with the
+current time and drops peers whose timestamp is older than the dead-peer timeout.
 
-I handled the main code implementation and project structure. The code has not been fully validated yet, so the next priority is testing, debugging, and preparing the two-machine demonstration.
+**Peer** (`engine/peer_node.c`), one process with these threads:
 
-We don't need to finish the entire final project for this midterm. Let's focus on demonstrating multithreading and file transfer successfully.
+- **Server thread:** accepts other peers; one thread per connection. A connection may
+  carry several `<GET file offset length>` requests; each gets `DATA n` + n bytes.
+  Requests over 1024 bytes get `<GET invalid>`. A file still being downloaded only
+  serves segments already on disk.
+- **Command thread:** the prompt (or the demo script's commands on stdin).
+- **One thread per download**, running N worker threads (4 by default):
+  1. The file is split into segments (`segment_size`, 64 KB by default, 128 KB in the demo).
+  2. Workers take the lowest missing segment (sequential selection), so each thread
+     works on a different segment.
+  3. For each segment the worker picks, among listed peers that hold it, the one with
+     the newest timestamp, and downloads it as 1024-byte chunks over one connection.
+     A peer that refuses or drops the connection is skipped until the tracker shows
+     a newer timestamp for it.
+  4. After a whole segment is written, it is recorded in `cache/<file>.progress` and
+     sent to the tracker as `updatetracker file 0 <bytes held>`, so other peers can
+     download it from us right away.
+  5. When no live peer has the next segments, the peer asks the tracker for the
+     latest tracker file every `retry_seconds` until they appear.
+  6. At the end the whole file's MD5 is compared with the tracker file's. The
+     cached `.track` and `.progress` files are then deleted.
+- **Heartbeat thread:** every refresh period, sends `updatetracker` for every shared
+  file (and the downloaded part of unfinished ones) and restarts unfinished downloads.
 
-GitHub: https://github.com/Nattylite04/CS4390---Project
+**Crash recovery.** On start-up the peer looks for `cache/*.track` files. For each
+one it reloads `cache/<file>.progress` and downloads only the missing segments.
+Progress files are written to a temp file and renamed, so stopping the peer at any
+moment is safe.
 
----
+## External code and libraries
 
-## Tracker server update (Muhammad Waleedullah)
-
-I took over the tracker server (`engine/relay_directory.c`) and got it tested and finished for the midterm.
-
-**What I tested:** compiled it with the makefile (no warnings) and tested every command by hand with `nc`:
-- `createtracker` returns `succ`, returns `ferr` if the tracker file is already there, and returns `fail` on a bad message
-- `updatetracker` returns `succ`, returns `ferr` if there's no tracker file, and returns `fail` on a bad message
-- `REQ LIST` returns the `<REP LIST X>` ... `<REP LIST END>` format
-- `GET file.track` returns `<REP GET BEGIN>` ... `<REP GET END md5>`
-
-I also ran the whole thing with the real peer program: peer 1 shared a 31,520 byte file and peer 2 downloaded it with 4 threads, and the MD5 matched.
-
-**What I added / fixed:**
-- **Dead peer removal.** The spec says the tracker has to drop peers that stop updating. When an `updatetracker` comes in, the tracker now removes any peer line whose timestamp is older than the timeout.
-- **Timeout in the config.** `sconfig` now takes an optional 3rd value, the timeout in seconds (`3490 torrents 900`). If it's missing it defaults to 900 sec (15 min), same as the peer refresh default.
-- **Error message fix.** A bad `updatetracker` used to answer `<updatetracker invalid fail>`. It now answers `<updatetracker filename fail>` like the spec says.
-- **Event logging.** Every request now prints which peer (ip:port) sent it and which thread is handling it, plus a line for LIST, for GET on a missing file, and for each dead peer removed. This helps for the demo screenshots, since you can see different threads serving different peers.
-
-**Multithreading check:** sent 20 LIST requests at the same time and all 20 were answered. The log shows them handled by different worker threads (`pthread_create` + `pthread_detach` for each connection, with one mutex around the .track files).
+- **OpenSSL libcrypto** (EVP MD5 functions) for checksums: https://www.openssl.org/docs/man3.0/man3/EVP_DigestInit.html
+- **POSIX threads and BSD sockets** (glibc).
+- Socket patterns follow *Beej's Guide to Network Programming*: https://beej.us/guide/bgnet/
